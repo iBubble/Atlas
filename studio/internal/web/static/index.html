@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学生设计作业 AI 全链路视频工坊 · srvor-studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/editor.css" />
+</head>
+<body>
+  <!-- 全屏登录遮罩层 -->
+  <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card glass-panel">
+      <div class="auth-brand">
+        <div class="brand-logo">S</div>
+        <div>
+          <h1 id="auth-title">AI 全链路视频工坊</h1>
+          <p>学生设计作业解析 · 生图 · 动画 · 剪辑一体化工作台</p>
+        </div>
+      </div>
+      <form id="login-form" class="auth-form">
+        <label class="field-group">
+          <span>账号</span>
+          <input id="login-username" name="username" type="text" autocomplete="username" placeholder="请输入管理员账号" required />
+        </label>
+        <label class="field-group">
+          <span>密码</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
+        </label>
+        <div id="login-error" class="form-error hidden"></div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-lg">登录工作坊</button>
+      </form>
+      <p class="auth-hint">请联系系统管理员获取访问凭证，会话采用安全签名 Cookie 保护。</p>
+    </div>
+  </div>
+
+  <!-- 主应用外壳 -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- 顶部导航栏 -->
+    <header class="topbar glass-panel">
+      <div class="topbar-left">
+        <div class="brand-logo sm">S</div>
+        <div class="brand-text">
+          <strong>AI 设计作业视频工坊</strong>
+          <span class="subtitle">srvor-studio · 四步全链路创作</span>
+        </div>
+      </div>
+
+      <!-- 项目管理控制区 -->
+      <div class="topbar-project">
+        <label class="project-select-wrap" title="切换当前创作项目">
+          <span class="project-label">当前项目</span>
+          <select id="project-select" class="input-select"></select>
+        </label>
+        <button id="btn-new-project" type="button" class="btn btn-primary btn-sm">+ 新建项目</button>
+        <button id="btn-rename-project" type="button" class="btn btn-ghost btn-sm" title="重命名当前项目">重命名</button>
+        <button id="btn-delete-project" type="button" class="btn btn-danger-ghost btn-sm" title="删除当前项目">删除</button>
+      </div>
+
+      <!-- 全局任务与账号控制区 -->
+      <div class="topbar-right">
+        <div id="global-task-badge" class="task-badge hidden" title="点击查看当前运行任务">
+          <span class="pulse-dot"></span>
+          <span id="global-task-text">任务执行中</span>
+        </div>
+        <span id="user-badge" class="user-badge"></span>
+        <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </header>
+
+    <!-- 4步向导进度条 -->
+    <nav class="stepper-bar" aria-label="创作流程步骤">
+      <button type="button" class="step-tab active" data-step="1">
+        <span class="step-num">1</span>
+        <span class="step-info">
+          <strong>PDF 解析与拆解</strong>
+          <small>上传作业 · 多模态分析 · 局部框选</small>
+        </span>
+      </button>
+      <div class="step-connector"></div>
+      <button type="button" class="step-tab" data-step="2">
+        <span class="step-num">2</span>
+        <span class="step-info">
+          <strong>节点生图与选优</strong>
+          <small>Z-Image / Qwen-Edit · 串行队列</small>
+        </span>
+      </button>
+      <div class="step-connector"></div>
+      <button type="button" class="step-tab" data-step="3">
+        <span class="step-num">3</span>
+        <span class="step-info">
+          <strong>视频生成与微动</strong>
+          <small>H3-Video · FL2V · Turbo 4步</small>
+        </span>
+      </button>
+      <div class="step-connector"></div>
+      <button type="button" class="step-tab" data-step="4">
+        <span class="step-num">4</span>
+        <span class="step-info">
+          <strong>多轨剪辑与导出</strong>
+          <small>转场 · ASS 字幕 · 音乐 · MP4</small>
+        </span>
+      </button>
+    </nav>
+
+    <!-- 主工作区 -->
+    <main id="workspace-main" class="workspace-main">
+      <!-- 未选项目欢迎引导 -->
+      <section id="empty-project-state" class="empty-state hidden">
+        <div class="empty-card glass-panel">
+          <div class="empty-icon">🎬</div>
+          <h2>欢迎使用学生设计作业 AI 全链路视频工坊</h2>
+          <p>请先创建一个创作项目，上传学生设计作业 PDF，即可自动提取设计理念、拆分局部节点、生成高精度概念图与动态展示视频，并完成多轨剪辑导出。</p>
+          <button id="btn-empty-new-project" type="button" class="btn btn-primary btn-lg">+ 创建首个设计项目</button>
+        </div>
+      </section>
+
+      <section id="step-1" class="step-pane"></section>
+      <section id="step-2" class="step-pane hidden"></section>
+      <section id="step-3" class="step-pane hidden"></section>
+      <section id="step-4" class="step-pane hidden"></section>
+    </main>
+  </div>
+
+  <!-- 通用模态弹窗容器 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-box" class="modal-box glass-panel">
+      <div class="modal-header">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" type="button" class="btn-icon" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- 大图/视频灯箱预览容器 -->
+  <div id="lightbox-backdrop" class="lightbox-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-inner">
+      <div class="lightbox-header">
+        <span id="lightbox-title">预览</span>
+        <button id="lightbox-close" type="button" class="btn-icon" aria-label="关闭预览">✕</button>
+      </div>
+      <div id="lightbox-content" class="lightbox-content"></div>
+    </div>
+  </div>
+
+  <!-- 全局轻提示容器 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- 脚本加载顺序：核心框架 app.js 必须先于所有步骤模块加载 -->
+  <script src="/app.js"></script>
+  <script src="/step-pdf.js"></script>
+  <script src="/step-images.js"></script>
+  <script src="/step-video.js"></script>
+  <script src="/step-editor.js"></script>
+</body>
+</html>

@@ -1,0 +1,117 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// ChatProxy forwards OpenAI-compatible chat & multimodal requests to Qwen3.8-27B.
+type ChatProxy struct {
+	baseURL  string
+	maxBytes int64
+	client   *http.Client
+}
+
+// NewChatProxy initializes a streaming-capable chat proxy without global response timeout.
+func NewChatProxy(baseURL string, maxBytes int64) *ChatProxy {
+	return &ChatProxy{
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		maxBytes: maxBytes,
+		client: &http.Client{
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 120 * time.Second,
+				IdleConnTimeout:       90 * time.Second,
+			},
+		},
+	}
+}
+
+// HandleChat proxies POST /api/chat/completions to upstream /v1/chat/completions with SSE streaming.
+func (p *ChatProxy) HandleChat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "仅支持 POST 方法"})
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, p.maxBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取请求体失败"})
+		return
+	}
+	if int64(len(bodyBytes)) > p.maxBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": fmt.Sprintf("请求内容超过上限 (%d MB)", p.maxBytes>>20),
+		})
+		return
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的 JSON 请求体"})
+		return
+	}
+	if m, _ := payload["model"].(string); strings.TrimSpace(m) == "" {
+		payload["model"] = "qwen3.8-27b"
+	}
+	streamReq, _ := payload["stream"].(bool)
+	encoded, _ := json.Marshal(payload)
+
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, p.baseURL+"/v1/chat/completions", bytes.NewReader(encoded))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "构造上游请求失败"})
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	if streamReq {
+		upReq.Header.Set("Accept", "text/event-stream")
+	}
+
+	resp, err := p.client.Do(upReq)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error": "无法连接 Qwen3.8-27B 服务（可能正在启动或离线）: " + err.Error(),
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, resp.StatusCode, map[string]any{"error": readUpstreamError(resp.Body, resp.StatusCode)})
+		return
+	}
+
+	if !streamReq {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, resp.Body)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	reader := bufio.NewReaderSize(resp.Body, 4096)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			if _, wErr := w.Write(line); wErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}

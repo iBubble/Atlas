@@ -1,0 +1,19 @@
+[Unit]
+Description=SRVOR 学生设计作业 AI 全链路视频工坊 (srvor-studio CPU 服务)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/mnt/data/srvor/studio
+EnvironmentFile=/mnt/data/srvor/studio/.env
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=ASCEND_RT_VISIBLE_DEVICES=
+ExecStart=/mnt/data/srvor/studio/srvor-studio -env /mnt/data/srvor/studio/.env
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

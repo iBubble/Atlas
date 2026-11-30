@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{.Current.Title}} · SRVOR 多模态大模型综合实验台</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/components.css" />
+</head>
+<body data-page="{{.Current.ID}}">
+  <div id="auth-overlay" class="auth-overlay hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo">S</div>
+        <div>
+          <h1>SRVOR 多模态实验台</h1>
+          <p>昇腾 Ascend 910B2 · 多模态五大模型统一工作站</p>
+        </div>
+      </div>
+      <form id="login-form" class="auth-form">
+        <label for="access-key-input">访问口令 (Access Key)</label>
+        <input id="access-key-input" type="password" placeholder="请输入系统配置的访问口令" autocomplete="current-password" required />
+        <button type="submit" class="btn btn-primary btn-full" id="login-btn">验证并进入实验台</button>
+        <div id="login-error" class="form-error"></div>
+      </form>
+      <p class="auth-hint">受安全策略保护 · 口令由服务端独立密钥文件托管</p>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-logo sm">S</div>
+        <div class="brand-text">
+          <strong>SRVOR 大模型综合实验台</strong>
+          <span class="subtitle">Ascend 910B2 · NPU 4–7 独立栈</span>
+        </div>
+      </div>
+      <div id="status-bar" class="status-bar" title="每 10 秒自动刷新五大模型与 NPU 5 模式状态"></div>
+      <div class="topbar-actions">
+        <button id="refresh-status-btn" class="btn btn-ghost btn-sm" title="立即检测五大模型健康状态">刷新状态</button>
+        <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="切换暗色/亮色主题">浅色模式</button>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </header>
+
+    <div class="workspace-body">
+      <aside class="sidebar">
+        <nav class="nav-list">
+          {{range .Pages}}
+          <a class="nav-item{{if eq .ID $.Current.ID}} active{{end}}" href="{{.Path}}" data-tab="{{.ID}}"{{if eq .ID $.Current.ID}} aria-current="page"{{end}}>
+            <span class="nav-dot"></span>
+            <div>
+              <div class="nav-title">{{.Title}}</div>
+              <div class="nav-sub">{{.Sub}}</div>
+            </div>
+          </a>
+          {{end}}
+        </nav>
+        <div class="sidebar-footer">
+          <div class="meta-row"><span>服务端口</span><code>29104</code></div>
+          <div class="meta-row"><span>NPU 隔离</span><code>0 设备挂载</code></div>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <section id="tab-{{.Current.ID}}" class="tab-pane active"></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <div id="lightbox" class="lightbox hidden"><div class="lightbox-inner" id="lightbox-content"></div></div>
+
+  <script src="/core.js"></script>
+  <script src="{{.Current.Script}}"></script>
+</body>
+</html>
