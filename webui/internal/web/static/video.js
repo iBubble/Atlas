@@ -1,5 +1,5 @@
 (() => {
-  const { $, esc, toast, formatDuration, apiFetch, state } = window.SRVOR;
+  const { $, esc, toast, formatDuration, apiFetch, mountLoraPicker, formatLoraChip, state } = window.SRVOR;
   let refFiles = [];
   let pollTimer = null;
   let tickTimer = null;
@@ -7,8 +7,10 @@
   let lastSyncAt = 0;
   let origPromptBackup = "";
   let lastPreviewExpanded = "";
+  let loraPicker = null;
   const cardSigs = new Map();
   const etaCeilingByTask = new Map();
+  const etaStatusByTask = new Map();
 
   function renderPane() {
     const pane = $("#tab-video");
@@ -17,7 +19,7 @@
       <div class="grid-2">
         <form id="vid-form" class="card stack scroll-y">
           <h3 style="margin:0">MiniMax-H3 音视频生成</h3>
-          <div style="font-size:12px;color:var(--text-muted)">对接 MiniMax-H3 (:29102) <code>/v1/videos/sync</code>，后端异步队列 + 1800s 长超时防断连，支持带声 MP4 原生播放。</div>
+          <div style="font-size:12px;color:var(--text-muted)">对接 MiniMax-H3 (:29102) <code>/v1/videos</code> 原生异步任务接口，后端串行队列 + 无超时限制防断连，支持带声 MP4 原生播放。</div>
           <div><label>任务模式</label>
             <select id="vid-task">
               <option value="t2va">T2VA · 文生音视频（无需参考图）</option>
@@ -54,13 +56,26 @@
               <select id="vid-sampler"><option value="res_multistep">res_multistep（二阶推荐）</option><option value="euler">euler（一阶原生）</option></select>
             </div>
           </div>
+          <div id="vid-lora-mount"></div>
           <div class="field-grid">
             <div><label>画幅比例</label><select id="vid-ratio"><option value="16:9">16:9 (1344×768)</option><option value="9:16">9:16 (768×1344)</option><option value="1:1">1:1 (768×768)</option><option value="adaptive">adaptive (自适应参考图)</option></select></div>
-            <div><label>时长 (秒) / 帧率</label><div class="row"><input id="vid-duration" type="number" step="0.5" min="1" max="15" value="5.0" style="width:48%" /><input id="vid-fps" type="number" min="8" max="60" value="24" style="width:48%" /></div></div>
+            <div><label>时长 (4–15秒) / 帧率 (固定24)</label><div class="row"><input id="vid-duration" type="number" step="0.5" min="4" max="15" value="5.0" title="MiniMax-H3 输出时长需在 4–15 秒之间" style="width:48%" /><input id="vid-fps" type="number" value="24" readonly disabled title="MiniMax-H3 模型原生输出帧率固定为 24 fps，不可更改" style="width:48%;opacity:0.75;cursor:not-allowed" /></div></div>
           </div>
           <div class="field-grid">
             <div><label>去噪步数 / Flow Shift</label><div class="row"><input id="vid-steps" type="number" min="1" max="100" value="21" style="width:48%" /><input id="vid-shift" type="number" step="0.5" value="12" style="width:48%" /></div></div>
             <div><label>随机种子 Seed（选填）</label><input id="vid-seed" type="number" placeholder="留空随机" /></div>
+          </div>
+          <div class="subtitle-opt-box">
+            <div class="subtitle-opt-head">
+              <label class="prompt-expand-toggle"><input id="vid-anti-liquify" type="checkbox" /><span>🛡️ 开启防液化高画质优化（默认不勾选 · 极速 2–3 分钟）</span></label>
+            </div>
+            <div class="prompt-expand-tip" style="margin-top:4px">默认不勾选时采用极速稀疏与缓存加速，5–10 秒视频约 2–3 分钟出片；勾选后启用首尾全稠密保护与保守缓存，显著改善人物动作变形/液化，但渲染耗时大幅增加，15 秒满配或 Ref2VA 多参考图可能需要 20–40 分钟，系统支持无超时异步等待。</div>
+          </div>
+          <div class="subtitle-opt-box">
+            <div class="subtitle-opt-head">
+              <label class="prompt-expand-toggle"><input id="vid-lip-sync" type="checkbox" /><span>👄 开启 AI 对口型（人声唇形同步 · CPU 异步处理）</span></label>
+            </div>
+            <div class="prompt-expand-tip" style="margin-top:4px">勾选后，若开启 AI 扩写将引导主体正面/微侧中近景出镜；出片后先在 CPU 分离人声干声并逐帧对齐人物口型（于硬字幕烧录前执行），无清晰正脸或无人声时无损保留原片。</div>
           </div>
           <div class="subtitle-opt-box">
             <div class="subtitle-opt-head">
@@ -108,6 +123,25 @@
       lastPreviewExpanded = "";
       $("#vid-restore-btn").classList.add("hidden");
     });
+    loraPicker = mountLoraPicker({
+      container: "#vid-lora-mount",
+      target: "video",
+      promptEl: "#vid-prompt",
+      stepsEl: "#vid-steps",
+      includeKinds: ["peft"],
+      taskFilter: $("#vid-task").value,
+      onChange: sel => {
+        if (!sel?.lora_id) return;
+        const turboEl = $("#vid-turbo");
+        if (turboEl && turboEl.value !== "none") {
+          turboEl.value = "none";
+          $("#vid-steps").value = 21;
+          $("#vid-shift").value = 12;
+          $("#vid-steps").dispatchEvent(new Event("change"));
+          toast("单次生成仅支持 1 个 LoRA，已自动关闭 Turbo 加速", "info");
+        }
+      },
+    });
     syncModeUI();
     syncSubtitleUI();
   }
@@ -150,8 +184,20 @@
   function syncModeUI() {
     const task = $("#vid-task").value;
     $("#vid-ref-wrap").classList.toggle("hidden", task === "t2va");
-    $("#vid-ref-label").textContent = task === "fl2va" ? "上传 1 张首帧图，或 2 张图（第1张首帧 + 第2张尾帧）" : "上传 1~8 张主体参考图";
+    $("#vid-refs").accept = task === "ref2va"
+      ? "image/png,image/jpeg,image/webp,video/mp4,video/quicktime,.mp4,.mov"
+      : "image/png,image/jpeg,image/webp";
+    $("#vid-ref-label").textContent = task === "fl2va"
+      ? "上传 1 张首帧图，或 2 张图（第1张首帧 + 第2张尾帧）"
+      : "上传参考图或参考视频（最多 9 张图 / 3 段 MP4/MOV 视频）";
     if (task === "ref2va") $("#vid-ratio").value = "adaptive";
+    if (loraPicker) {
+      const prevId = loraPicker.getSelection().lora_id;
+      loraPicker.setTaskFilter(task);
+      if (prevId && !loraPicker.getSelection().lora_id) {
+        toast("当前任务模式不适用此前所选 LoRA，已自动取消选择", "info");
+      }
+    }
   }
 
   function syncTurboPreset() {
@@ -159,9 +205,17 @@
     if (turbo === "fl2v_4step") {
       $("#vid-steps").value = 5; $("#vid-shift").value = 6;
       $("#vid-lora-path").placeholder = state.defaults.turbo_fl2v_path || "/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors";
+      if (loraPicker?.getSelection().lora_id) {
+        loraPicker.clear({ silent: true });
+        toast("单次生成仅支持 1 个 LoRA，已自动取消社区增强 LoRA", "info");
+      }
     } else if (turbo === "ref2v_8step") {
       $("#vid-steps").value = 9; $("#vid-shift").value = 6;
       $("#vid-lora-path").placeholder = state.defaults.turbo_ref2v_path || "/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors";
+      if (loraPicker?.getSelection().lora_id) {
+        loraPicker.clear({ silent: true });
+        toast("单次生成仅支持 1 个 LoRA，已自动取消社区增强 LoRA", "info");
+      }
     } else {
       $("#vid-steps").value = 21; $("#vid-shift").value = 12;
     }
@@ -170,8 +224,11 @@
   function onSelectRefs(e) {
     for (const f of Array.from(e.target.files || [])) refFiles.push({ file: f, preview: URL.createObjectURL(f) });
     e.target.value = "";
-    $("#vid-ref-thumbs").innerHTML = refFiles.map((r, i) => `
-      <div class="thumb-chip" title="#${i + 1} ${esc(r.file.name)}"><img src="${r.preview}" /><button type="button" data-idx="${i}">×</button></div>`).join("");
+    $("#vid-ref-thumbs").innerHTML = refFiles.map((r, i) => {
+      const isVid = (r.file.type || "").startsWith("video/") || /\.(mp4|mov)$/i.test(r.file.name);
+      const mediaTag = isVid ? `<video src="${r.preview}" muted style="width:100%;height:100%;object-fit:cover"></video>` : `<img src="${r.preview}" />`;
+      return `<div class="thumb-chip" title="#${i + 1} ${esc(r.file.name)}">${mediaTag}<button type="button" data-idx="${i}">×</button></div>`;
+    }).join("");
     $("#vid-ref-thumbs").querySelectorAll("button").forEach(b => b.addEventListener("click", () => {
       const [rem] = refFiles.splice(Number(b.dataset.idx), 1);
       if (rem) URL.revokeObjectURL(rem.preview);
@@ -194,12 +251,22 @@
     fd.append("aspect_ratio", ratio);
     if (dims && $("#vid-task").value === "t2va") { fd.append("width", dims[0]); fd.append("height", dims[1]); }
     fd.append("short_edge", "768");
-    fd.append("duration", $("#vid-duration").value);
-    fd.append("fps", $("#vid-fps").value);
+    const durationVal = Number($("#vid-duration").value);
+    if (!Number.isFinite(durationVal) || durationVal < 4 || durationVal > 15) {
+      toast("MiniMax-H3 视频时长需在 4 至 15 秒之间", "err");
+      return;
+    }
+    fd.append("duration", String(durationVal));
+    fd.append("fps", "24");
     fd.append("num_inference_steps", $("#vid-steps").value);
     fd.append("flow_shift", $("#vid-shift").value);
     if ($("#vid-seed").value.trim()) fd.append("seed", $("#vid-seed").value.trim());
     if ($("#vid-lora-path").value.trim()) fd.append("lora_path", $("#vid-lora-path").value.trim());
+    const loraSel = loraPicker ? loraPicker.getSelection() : { lora_id: "", lora_scale: null };
+    if (loraSel.lora_id) {
+      fd.append("lora_id", loraSel.lora_id);
+      if (Number.isFinite(loraSel.lora_scale)) fd.append("lora_scale", String(loraSel.lora_scale));
+    }
     if ($("#vid-audio-url").value.trim()) fd.append("audio_reference_url", $("#vid-audio-url").value.trim());
     const subEnabled = $("#vid-subtitle-enabled").checked;
     const subZh = $("#vid-subtitle-zh").checked;
@@ -211,6 +278,8 @@
     fd.append("subtitle_enabled", subEnabled ? "true" : "false");
     fd.append("subtitle_zh", subZh ? "true" : "false");
     fd.append("subtitle_en", subEn ? "true" : "false");
+    fd.append("anti_liquify", $("#vid-anti-liquify").checked ? "true" : "false");
+    fd.append("lip_sync", $("#vid-lip-sync").checked ? "true" : "false");
     if ($("#vid-task").value !== "t2va") refFiles.forEach(r => fd.append("references", r.file, r.file.name));
 
     $("#vid-submit-btn").disabled = true;
@@ -248,9 +317,16 @@
   }
 
   function formatEtaText(t, deltaSec) {
+    const prev = etaStatusByTask.get(t.id);
+    const serverEta = typeof t.eta_seconds === "number" ? t.eta_seconds : -1;
+    if (!prev || prev.status !== t.status || prev.stage !== t.stage || prev.serverEta !== serverEta) {
+      etaCeilingByTask.delete(t.id);
+    }
+    etaStatusByTask.set(t.id, { status: t.status, stage: t.stage, serverEta });
+
     if (t.status === "queued") return "等待调度";
-    if (typeof t.eta_seconds === "number" && t.eta_seconds >= 0) {
-      let rem = Math.max(0, t.eta_seconds - deltaSec);
+    if (serverEta >= 0) {
+      let rem = Math.max(0, serverEta - deltaSec);
       if (etaCeilingByTask.has(t.id)) rem = Math.min(rem, etaCeilingByTask.get(t.id));
       etaCeilingByTask.set(t.id, rem);
       if (rem > 0) return formatSec(rem);
@@ -272,7 +348,8 @@
   function taskSignature(t) {
     return [
       t.status, t.stage, t.stage_label, t.progress, t.step, t.total_steps, t.step_rate, t.eta_seconds,
-      t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.expanded_prompt, t.params?.expand_note,
+      t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.lora_id, t.params?.lora_name, t.params?.lora_effect, t.params?.lora_scale, t.params?.expanded_prompt, t.params?.expand_note,
+      t.params?.anti_liquify, t.params?.lip_sync, t.params?.lipsync_status, t.params?.lipsync_frames, t.params?.lipsync_note,
       t.params?.subtitle_enabled, (t.params?.subtitle_langs || []).join(","), t.params?.subtitle_status,
       t.params?.subtitle_note, t.params?.subtitle_count, t.params?.subtitle_preview, t.result?.item?.url
     ].join("|");
@@ -294,6 +371,20 @@
         : `<span class="task-meta-chip">步数 <strong>第 ${t.step || 0} / ${t.total_steps} 步</strong></span>`);
     }
     if (t.step_rate) chips.push(`<span class="task-meta-chip">速率 <strong>${esc(t.step_rate)}</strong></span>`);
+    if (t.params?.anti_liquify) chips.push(`<span class="task-meta-chip">🛡️ <strong>防液化高画质</strong></span>`);
+    const lipEnabled = !!t.params?.lip_sync;
+    const lipStatus = t.params?.lipsync_status || "";
+    const lipNote = t.params?.lipsync_note || "";
+    const lipFrames = Number(t.params?.lipsync_frames) || 0;
+    if (lipEnabled) {
+      if (lipStatus === "synced") {
+        chips.push(`<span class="task-meta-chip subtitle-chip-ok">👄 <strong>已对口型 · ${lipFrames} 帧</strong></span>`);
+      } else if (!lipStatus) {
+        chips.push(`<span class="task-meta-chip">👄 <strong>AI 对口型</strong></span>`);
+      }
+    }
+    const loraChip = formatLoraChip(t.params);
+    if (loraChip) chips.push(loraChip);
     const seedTag = t.params?.seed ? ` · seed ${esc(t.params.seed)}` : "";
     const expandedPrompt = t.params?.expanded_prompt || "";
     const expandNote = t.params?.expand_note || "";
@@ -314,7 +405,7 @@
     return `<div class="task-head">
         <div class="row"><span class="badge badge-${esc(t.status)}">${stLabel}</span><code>${esc(t.params?.task || "")} · ${t.params?.num_inference_steps || ""}步${seedTag}</code></div>
         <div class="task-timing">
-          <span>已耗时 <strong data-elapsed-id="${esc(t.id)}">${formatSec(elapsedSec)}</strong></span>
+          ${t.status === "queued" ? `<span>排队等待中</span>` : `<span>已耗时 <strong data-elapsed-id="${esc(t.id)}">${formatSec(elapsedSec)}</strong></span>`}
           ${isActive ? `<span class="task-eta">预计剩余 <span data-eta-id="${esc(t.id)}">${formatEtaText(t, 0)}</span></span>` : ""}
           ${isActive ? `<button type="button" class="btn btn-danger btn-sm vid-cancel" data-id="${esc(t.id)}">取消任务</button>` : ""}
         </div>
@@ -333,6 +424,7 @@
       ${expandedPrompt ? `<details class="task-expanded-box"><summary>✨ 查看实际送入模型的英文描述（Qwen3.8 扩写）</summary><div class="task-expanded-text">${esc(expandedPrompt)}</div></details>` : ""}
       ${subPreview ? `<details class="task-expanded-box"><summary>🎬 查看已烧录同步硬字幕内容（${subCount} 条 · ${esc(subLangLabel)}）</summary><div class="task-expanded-text" style="white-space:pre-wrap">${esc(subPreview)}</div></details>` : ""}
       ${expandNote ? `<div class="task-expand-warn">${esc(expandNote)}</div>` : ""}
+      ${lipNote ? `<div class="task-expand-warn">${esc(lipNote)}</div>` : ""}
       ${subNote ? `<div class="task-expand-warn">${esc(subNote)}</div>` : ""}
       ${t.error ? `<div class="form-error">${esc(t.error)}</div>` : ""}
       ${item ? `<div><video controls playsinline preload="metadata" src="${esc(item.url)}" style="width:100%;max-height:380px;border-radius:8px;background:#000"></video>
@@ -348,6 +440,7 @@
     if (!tasks.length) {
       cardSigs.clear();
       etaCeilingByTask.clear();
+      etaStatusByTask.clear();
       box.innerHTML = `<div style="color:var(--text-muted)">暂无音视频任务。生成耗时通常在数十秒至数分钟，系统将在此实时显示渲染进度并持久落盘。</div>`;
       return;
     }
@@ -355,10 +448,10 @@
     box.querySelectorAll(".task-card[data-task-id]").forEach(el => existing.set(el.dataset.taskId, el));
     const keepIds = new Set(tasks.map(t => t.id));
     for (const [id, el] of existing) {
-      if (!keepIds.has(id)) { el.remove(); cardSigs.delete(id); etaCeilingByTask.delete(id); }
+      if (!keepIds.has(id)) { el.remove(); cardSigs.delete(id); etaCeilingByTask.delete(id); etaStatusByTask.delete(id); }
     }
     tasks.forEach(t => {
-      if (t.status !== "queued" && t.status !== "running") etaCeilingByTask.delete(t.id);
+      if (t.status !== "queued" && t.status !== "running") { etaCeilingByTask.delete(t.id); etaStatusByTask.delete(t.id); }
     });
     if (!existing.size) box.innerHTML = "";
 
@@ -409,9 +502,11 @@
     const deltaSec = Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000));
     for (const t of lastTasks) {
       if (t.status !== "queued" && t.status !== "running") continue;
-      const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
-      const elEl = document.querySelector(`[data-elapsed-id="${CSS.escape(t.id)}"]`);
-      if (elEl) elEl.textContent = formatSec(baseElapsed + deltaSec);
+      if (t.status === "running") {
+        const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
+        const elEl = document.querySelector(`[data-elapsed-id="${CSS.escape(t.id)}"]`);
+        if (elEl) elEl.textContent = formatSec(baseElapsed + deltaSec);
+      }
       const etaEl = document.querySelector(`[data-eta-id="${CSS.escape(t.id)}"]`);
       if (etaEl) etaEl.textContent = formatEtaText(t, deltaSec);
     }

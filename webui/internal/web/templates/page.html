@@ -14,7 +14,7 @@
         <div class="brand-logo">S</div>
         <div>
           <h1>SRVOR 多模态实验台</h1>
-          <p>昇腾 Ascend 910B2 · 多模态五大模型统一工作站</p>
+          <p>昇腾 Ascend 910B2 · 多模态六大模型统一工作站</p>
         </div>
       </div>
       <form id="login-form" class="auth-form">
@@ -36,9 +36,14 @@
           <span class="subtitle">Ascend 910B2 · NPU 4–7 独立栈</span>
         </div>
       </div>
-      <div id="status-bar" class="status-bar" title="每 10 秒自动刷新五大模型与 NPU 5 模式状态"></div>
+      <div id="status-bar" class="status-bar" aria-label="六大模型状态与实时排队"></div>
       <div class="topbar-actions">
-        <button id="refresh-status-btn" class="btn btn-ghost btn-sm" title="立即检测五大模型健康状态">刷新状态</button>
+        <div id="telemetry-strip" class="telemetry-strip">
+          <div id="telemetry-badges" class="telemetry-badges" tabindex="0" aria-label="系统总功率、温度与并发压力监控"></div>
+          <div id="telemetry-popover" class="telemetry-popover hidden" role="tooltip" aria-live="polite"></div>
+        </div>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <button id="refresh-status-btn" class="btn btn-ghost btn-sm" title="立即检测六大模型健康状态">刷新状态</button>
         <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="切换暗色/亮色主题">浅色模式</button>
         <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
       </div>

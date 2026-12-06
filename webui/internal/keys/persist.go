@@ -68,6 +68,8 @@ func (s *Store) setFieldLocked(target, val string) {
 		s.data.Image = val
 	case TargetVideo:
 		s.data.Video = val
+	case TargetMusic:
+		s.data.Music = val
 	case TargetWebUI:
 		s.data.WebUI = val
 	}
@@ -130,6 +132,14 @@ func (s *Store) loadOrInit() error {
 			return err
 		}
 		s.data.Video = k
+		dirty = true
+	}
+	if s.data.Music == "" {
+		k, err := generateKey(TargetMusic)
+		if err != nil {
+			return err
+		}
+		s.data.Music = k
 		dirty = true
 	}
 	if s.data.UpdatedAt == "" {
@@ -201,6 +211,8 @@ func generateKey(target string) (string, error) {
 		return "sk-srvor-img-" + token, nil
 	case TargetVideo:
 		return "sk-srvor-vid-" + token, nil
+	case TargetMusic:
+		return "sk-srvor-mus-" + token, nil
 	case TargetWebUI:
 		return "sk-srvor-ui-" + token, nil
 	default:

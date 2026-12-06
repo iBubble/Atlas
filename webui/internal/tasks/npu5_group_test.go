@@ -101,3 +101,24 @@ func TestNPU5SharedSerialMutexAndIndependentListFilter(t *testing.T) {
 		t.Fatal("expected HasActiveKinds=false after all finished")
 	}
 }
+
+func TestUnlimitedTimeoutOnlyRespectsCancel(t *testing.T) {
+	mgr := NewManager(map[string]int{"mtv": 1})
+	started := make(chan struct{})
+	var hasDeadline bool
+
+	job := mgr.Submit("mtv", "长任务永不超时验证", nil, 0, func(ctx context.Context) (map[string]any, error) {
+		_, hasDeadline = ctx.Deadline()
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	<-started
+	if hasDeadline {
+		t.Fatal("expected no deadline when timeout=0")
+	}
+	if !mgr.Cancel(job.ID) {
+		t.Fatal("expected Cancel to succeed on unlimited task")
+	}
+	waitTaskStatus(t, mgr, job.ID, StatusCanceled)
+}

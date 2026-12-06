@@ -169,10 +169,11 @@ func formatStepRate(raw string) string {
 }
 
 type logObservation struct {
-	attempted bool
-	readable  bool
-	newOffset int64
-	sample    tqdmSample
+	attempted   bool
+	readable    bool
+	newOffset   int64
+	sample      tqdmSample
+	musicSample musicLogSample
 }
 
 func observeTaskLog(path string, offset int64) logObservation {
@@ -184,21 +185,27 @@ func observeTaskLog(path string, offset int64) logObservation {
 		return logObservation{attempted: true, readable: false, newOffset: offset}
 	}
 	return logObservation{
-		attempted: true,
-		readable:  true,
-		newOffset: effOffset,
-		sample:    parseLatestTqdm(raw),
+		attempted:   true,
+		readable:    true,
+		newOffset:   effOffset,
+		sample:      parseLatestTqdm(raw),
+		musicSample: parseLatestMusicLog(raw),
 	}
 }
 
 func applyProgressLocked(t *Task, now time.Time, obs logObservation, queuePos int) {
 	if t.FinishedAt == nil {
-		d := now.Sub(t.CreatedAt)
-		if d < 0 {
-			d = 0
+		if t.Status == StatusQueued || t.StartedAt == nil {
+			t.ElapsedMS = 0
+			t.ElapsedSeconds = 0
+		} else {
+			d := now.Sub(*t.StartedAt)
+			if d < 0 {
+				d = 0
+			}
+			t.ElapsedMS = d.Milliseconds()
+			t.ElapsedSeconds = int(d.Seconds())
 		}
-		t.ElapsedMS = d.Milliseconds()
-		t.ElapsedSeconds = int(d.Seconds())
 	} else {
 		if t.ElapsedMS < 0 {
 			t.ElapsedMS = 0
@@ -270,7 +277,21 @@ func applyRunningProgressLocked(t *Task, now time.Time, obs logObservation) {
 		t.Stage = t.customStage
 		t.StageLabel = t.customLabel
 		t.Progress = t.customProgress
-		t.ETASeconds = -1
+		if t.customETASec >= 0 {
+			since := 0
+			if !t.customStageAt.IsZero() {
+				if d := int(now.Sub(t.customStageAt).Seconds()); d > 0 {
+					since = d
+				}
+			}
+			rem := t.customETASec - since
+			if rem < 0 {
+				rem = 0
+			}
+			t.ETASeconds = rem
+		} else {
+			t.ETASeconds = -1
+		}
 		if t.customDetail != "" {
 			t.ProgressDetail = t.customDetail
 		} else {
@@ -280,6 +301,10 @@ func applyRunningProgressLocked(t *Task, now time.Time, obs logObservation) {
 	}
 	if obs.attempted && obs.readable && obs.newOffset != t.logOffset {
 		t.logOffset = obs.newOffset
+	}
+	if t.Kind == "music" {
+		applyMusicRunningProgressLocked(t, now, obs)
+		return
 	}
 	if !obs.attempted || !obs.readable || !obs.sample.Found {
 		if t.Kind == "z_image" {
@@ -313,7 +338,7 @@ func applyRunningProgressLocked(t *Task, now time.Time, obs logObservation) {
 		t.lastRawETA = s.ETASeconds
 		t.lastHasETA = s.HasETA
 	}
-	if t.Kind == "video" {
+	if t.Kind == "video" || t.Kind == "recast" {
 		applyVideoRunningProgressLocked(t, now, s, stepChanged)
 		return
 	}

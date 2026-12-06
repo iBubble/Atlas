@@ -30,6 +30,9 @@ func TestStoreLifecycleAndAtomicPersistence(t *testing.T) {
 	if !strings.HasPrefix(snap.Video, "sk-srvor-vid-") || len(snap.Video) != len("sk-srvor-vid-")+24 {
 		t.Fatalf("unexpected video initial key: %q", snap.Video)
 	}
+	if !strings.HasPrefix(snap.Music, "sk-srvor-mus-") || len(snap.Music) != len("sk-srvor-mus-")+24 {
+		t.Fatalf("unexpected music initial key: %q", snap.Music)
+	}
 	if snap.WebUI != "InitialWebUIPass!2026" {
 		t.Fatalf("expected webui fallback key, got %q", snap.WebUI)
 	}
@@ -72,10 +75,14 @@ func TestStoreLifecycleAndAtomicPersistence(t *testing.T) {
 		t.Fatal("expected invalid target error")
 	}
 
-	// Regenerate image & set webui
+	// Regenerate image & music, set webui
 	newImg, err := st.Regenerate(TargetImage)
 	if err != nil || !strings.HasPrefix(newImg, "sk-srvor-img-") || newImg == snap.Image {
 		t.Fatalf("unexpected regenerated image key: %q err=%v", newImg, err)
+	}
+	newMus, err := st.Regenerate(TargetMusic)
+	if err != nil || !strings.HasPrefix(newMus, "sk-srvor-mus-") || newMus == snap.Music {
+		t.Fatalf("unexpected regenerated music key: %q err=%v", newMus, err)
 	}
 	if _, err := st.Set(TargetWebUI, "RotatedWebUIKey#99"); err != nil {
 		t.Fatalf("Set webui key: %v", err)
@@ -86,7 +93,7 @@ func TestStoreLifecycleAndAtomicPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload NewStore: %v", err)
 	}
-	if st2.Get(TargetLLM) != updated || st2.Get(TargetImage) != newImg || st2.Get(TargetWebUI) != "RotatedWebUIKey#99" {
+	if st2.Get(TargetLLM) != updated || st2.Get(TargetImage) != newImg || st2.Get(TargetMusic) != newMus || st2.Get(TargetWebUI) != "RotatedWebUIKey#99" {
 		t.Fatalf("reloaded keys mismatch: %+v", st2.Snapshot())
 	}
 }
@@ -105,7 +112,7 @@ func TestBackwardCompatLegacyAPIKeysJSON(t *testing.T) {
 	if snap.LLM != "sk-legacy-llm-0001" || snap.Image != "sk-legacy-img-0002" || snap.Video != "sk-legacy-vid-0003" || snap.WebUI != "legacy-ui-pass-0004" {
 		t.Fatalf("legacy keys must be preserved untouched: %+v", snap)
 	}
-	if !strings.HasPrefix(snap.T2I, "sk-srvor-t2i-") || !strings.HasPrefix(snap.I2I, "sk-srvor-i2i-") {
-		t.Fatalf("expected auto-backfilled t2i & i2i keys: %+v", snap)
+	if !strings.HasPrefix(snap.T2I, "sk-srvor-t2i-") || !strings.HasPrefix(snap.I2I, "sk-srvor-i2i-") || !strings.HasPrefix(snap.Music, "sk-srvor-mus-") {
+		t.Fatalf("expected auto-backfilled t2i, i2i & music keys: %+v", snap)
 	}
 }

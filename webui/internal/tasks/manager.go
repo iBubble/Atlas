@@ -58,6 +58,8 @@ type Task struct {
 	customLabel       string
 	customDetail      string
 	customProgress    int
+	customETASec      int
+	customStageAt     time.Time
 	diffuseStartedAt  time.Time
 	prevStep          int
 	prevStepElapsed   int
@@ -142,6 +144,23 @@ func (m *Manager) semKeyLocked(kind string) string {
 	return kind
 }
 
+// AcquireGroup acquires a semaphore slot for a shared hardware group (e.g. npu5) and returns a release func.
+func (m *Manager) AcquireGroup(ctx context.Context, group string) (func(), error) {
+	m.mu.RLock()
+	sem := m.sems[group]
+	m.mu.RUnlock()
+	if sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-sem }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // HasActiveKinds returns true if any task matching one of kinds is currently queued or running.
 func (m *Manager) HasActiveKinds(kinds ...string) bool {
 	if len(kinds) == 0 {
@@ -162,6 +181,181 @@ func (m *Manager) HasActiveKinds(kinds ...string) bool {
 		}
 	}
 	return false
+}
+
+// GroupStats 汇总单个并发分组（如 npu5、npu67、music、voiceclone）的容量与实时活跃任务。
+type GroupStats struct {
+	Group        string   `json:"group"`
+	Limit        int      `json:"limit"`
+	Running      int      `json:"running"`
+	Queued       int      `json:"queued"`
+	RunningKinds []string `json:"running_kinds,omitempty"`
+	QueuedKinds  []string `json:"queued_kinds,omitempty"`
+}
+
+// ActiveTaskSummary 描述正在执行或排队中的单个任务摘要信息，用于顶栏实时状态与悬停详情展示。
+type ActiveTaskSummary struct {
+	ID             string    `json:"id"`
+	Kind           string    `json:"kind"`
+	KindLabel      string    `json:"kind_label"`
+	Group          string    `json:"group"`
+	Status         string    `json:"status"`
+	QueuePosition  int       `json:"queue_position"`
+	Progress       int       `json:"progress"`
+	Stage          string    `json:"stage"`
+	StageLabel     string    `json:"stage_label"`
+	ElapsedSeconds int       `json:"elapsed_seconds"`
+	ETASeconds     int       `json:"eta_seconds"`
+	Prompt         string    `json:"prompt,omitempty"`
+	Route          string    `json:"route,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// QueueStats 汇总任务管理器的全局并发与排队快照。
+type QueueStats struct {
+	Running int                   `json:"running"`
+	Queued  int                   `json:"queued"`
+	Groups  map[string]GroupStats `json:"groups"`
+	ByKind  map[string][2]int     `json:"by_kind"`
+	Tasks   []ActiveTaskSummary   `json:"tasks"`
+}
+
+func taskKindMeta(kind string) (label, route string) {
+	switch kind {
+	case "z_image":
+		return "文生图", "/t2i"
+	case "qwen_edit":
+		return "图生图", "/i2i"
+	case "image":
+		return "4K 精绘", "/image"
+	case "video":
+		return "音视频", "/video"
+	case "recast":
+		return "白模换角", "/recast"
+	case "mtv":
+		return "AI MTV", "/music"
+	case "music":
+		return "音乐创作", "/music"
+	case "voiceclone":
+		return "声音克隆", "/voiceclone"
+	default:
+		return kind, ""
+	}
+}
+
+func truncateTaskPrompt(raw string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+// SnapshotStats 返回只读的任务运行与排队快照（含最新进度与排队序号）。
+func (m *Manager) SnapshotStats() QueueStats {
+	m.mu.RLock()
+	probes := make([]logProbe, 0, 2)
+	for _, t := range m.tasks {
+		if t.Status == StatusRunning && t.FinishedAt == nil {
+			probes = append(probes, logProbe{id: t.ID, path: t.logPath, offset: t.logOffset})
+		}
+	}
+	m.mu.RUnlock()
+
+	obsMap := make(map[string]logObservation, len(probes))
+	for _, p := range probes {
+		obsMap[p.id] = observeTaskLog(p.path, p.offset)
+	}
+
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, t := range m.tasks {
+		if t.FinishedAt == nil && (t.Status == StatusRunning || t.Status == StatusQueued) {
+			qpos := m.queuePositionLocked(t)
+			applyProgressLocked(t, now, obsMap[t.ID], qpos)
+		}
+	}
+	applyMusicQueueETAsLocked(m.tasks)
+
+	groups := make(map[string]GroupStats, len(m.sems))
+	for name, sem := range m.sems {
+		groups[name] = GroupStats{Group: name, Limit: cap(sem)}
+	}
+	byKind := make(map[string][2]int)
+	runningSeen := make(map[string]map[string]struct{})
+	queuedSeen := make(map[string]map[string]struct{})
+	activeTasks := make([]ActiveTaskSummary, 0)
+
+	stats := QueueStats{Groups: groups, ByKind: byKind, Tasks: activeTasks}
+	for _, t := range m.tasks {
+		if t.Status != StatusRunning && t.Status != StatusQueued {
+			continue
+		}
+		grp := m.semKeyLocked(t.Kind)
+		gs, ok := groups[grp]
+		if !ok {
+			gs = GroupStats{Group: grp, Limit: 1}
+		}
+		kc := byKind[t.Kind]
+		if t.Status == StatusRunning {
+			stats.Running++
+			gs.Running++
+			kc[0]++
+			if runningSeen[grp] == nil {
+				runningSeen[grp] = make(map[string]struct{})
+			}
+			if _, dup := runningSeen[grp][t.Kind]; !dup {
+				runningSeen[grp][t.Kind] = struct{}{}
+				gs.RunningKinds = append(gs.RunningKinds, t.Kind)
+			}
+		} else {
+			stats.Queued++
+			gs.Queued++
+			kc[1]++
+			if queuedSeen[grp] == nil {
+				queuedSeen[grp] = make(map[string]struct{})
+			}
+			if _, dup := queuedSeen[grp][t.Kind]; !dup {
+				queuedSeen[grp][t.Kind] = struct{}{}
+				gs.QueuedKinds = append(gs.QueuedKinds, t.Kind)
+			}
+		}
+		byKind[t.Kind] = kc
+		groups[grp] = gs
+		kLabel, route := taskKindMeta(t.Kind)
+		activeTasks = append(activeTasks, ActiveTaskSummary{
+			ID: t.ID, Kind: t.Kind, KindLabel: kLabel, Group: grp,
+			Status: t.Status, QueuePosition: t.QueuePosition, Progress: t.Progress,
+			Stage: t.Stage, StageLabel: t.StageLabel,
+			ElapsedSeconds: t.ElapsedSeconds, ETASeconds: t.ETASeconds,
+			Prompt: truncateTaskPrompt(t.Prompt, 60), Route: route, CreatedAt: t.CreatedAt,
+		})
+	}
+	for k, gs := range groups {
+		sort.Strings(gs.RunningKinds)
+		sort.Strings(gs.QueuedKinds)
+		groups[k] = gs
+	}
+	sort.Slice(activeTasks, func(i, j int) bool {
+		if activeTasks[i].Status != activeTasks[j].Status {
+			return activeTasks[i].Status == StatusRunning
+		}
+		if activeTasks[i].Group != activeTasks[j].Group {
+			return activeTasks[i].Group < activeTasks[j].Group
+		}
+		if activeTasks[i].QueuePosition != activeTasks[j].QueuePosition {
+			return activeTasks[i].QueuePosition < activeTasks[j].QueuePosition
+		}
+		if !activeTasks[i].CreatedAt.Equal(activeTasks[j].CreatedAt) {
+			return activeTasks[i].CreatedAt.Before(activeTasks[j].CreatedAt)
+		}
+		return activeTasks[i].ID < activeTasks[j].ID
+	})
+	stats.Tasks = activeTasks
+	return stats
 }
 
 // SetLogsDir configures the directory containing engine logs (h3_image.log, h3_video.log).
@@ -199,8 +393,10 @@ func (m *Manager) resolveLogPathLocked(kind string) string {
 		return filepath.Join(m.logsDir, "qwen_edit.log")
 	case "image":
 		return filepath.Join(m.logsDir, "h3_image.log")
-	case "video":
+	case "video", "recast":
 		return filepath.Join(m.logsDir, "h3_video.log")
+	case "music":
+		return filepath.Join(m.logsDir, "yue2.log")
 	default:
 		return ""
 	}
@@ -227,22 +423,25 @@ func (m *Manager) Submit(kind, prompt string, params map[string]any, timeout tim
 		ETASeconds: -1,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	qCtx, qCancel := context.WithCancel(context.Background())
 	m.mu.Lock()
 	m.tasks[id] = t
-	m.cancels[id] = cancel
+	m.cancels[id] = qCancel
 	m.pruneLocked()
 	qpos := m.queuePositionLocked(t)
 	applyProgressLocked(t, now, logObservation{}, qpos)
+	if t.Kind == "music" {
+		applyMusicQueueETAsLocked(m.tasks)
+	}
 	snap := m.cloneLocked(t)
 	m.mu.Unlock()
 
-	go m.run(id, kind, ctx, cancel, fn)
+	go m.run(id, kind, qCtx, qCancel, timeout, fn)
 	return snap
 }
 
-func (m *Manager) run(id, kind string, ctx context.Context, cancel context.CancelFunc, fn Runner) {
-	defer cancel()
+func (m *Manager) run(id, kind string, qCtx context.Context, qCancel context.CancelFunc, timeout time.Duration, fn Runner) {
+	defer qCancel()
 	defer func() {
 		m.mu.Lock()
 		delete(m.cancels, id)
@@ -257,11 +456,18 @@ func (m *Manager) run(id, kind string, ctx context.Context, cancel context.Cance
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
-		case <-ctx.Done():
-			m.finish(id, StatusCanceled, nil, "任务在排队期间已取消或超时")
+		case <-qCtx.Done():
+			m.finish(id, StatusCanceled, nil, "任务在排队期间已取消")
 			return
 		}
 	}
+
+	execCtx := qCtx
+	var execCancel context.CancelFunc = func() {}
+	if timeout > 0 {
+		execCtx, execCancel = context.WithTimeout(qCtx, timeout)
+	}
+	defer execCancel()
 
 	m.mu.RLock()
 	logPath := m.resolveLogPathLocked(kind)
@@ -285,11 +491,11 @@ func (m *Manager) run(id, kind string, ctx context.Context, cancel context.Cance
 	}
 	m.mu.Unlock()
 
-	runCtx := context.WithValue(ctx, taskIDCtxKey{}, id)
+	runCtx := context.WithValue(execCtx, taskIDCtxKey{}, id)
 	res, err := fn(runCtx)
 	if err != nil {
 		st := StatusFailed
-		if ctx.Err() == context.Canceled {
+		if qCtx.Err() == context.Canceled {
 			st = StatusCanceled
 		}
 		m.finish(id, st, nil, err.Error())
@@ -325,7 +531,15 @@ func (m *Manager) finish(id, status string, result map[string]any, errMsg string
 	t.Result = result
 	t.Error = errMsg
 	t.FinishedAt = &now
-	t.ElapsedMS = now.Sub(t.CreatedAt).Milliseconds()
+	if t.StartedAt != nil {
+		d := now.Sub(*t.StartedAt)
+		if d < 0 {
+			d = 0
+		}
+		t.ElapsedMS = d.Milliseconds()
+	} else {
+		t.ElapsedMS = 0
+	}
 	applyProgressLocked(t, now, obs, 0)
 }
 
@@ -362,6 +576,9 @@ func (m *Manager) Get(id string) (*Task, bool) {
 	if t.FinishedAt == nil {
 		qpos := m.queuePositionLocked(t)
 		applyProgressLocked(t, now, obs, qpos)
+		if t.Kind == "music" {
+			applyMusicQueueETAsLocked(m.tasks)
+		}
 	}
 	return m.cloneLocked(t), true
 }
@@ -388,7 +605,6 @@ func (m *Manager) List(kind string) []*Task {
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
 		if kind != "" && t.Kind != kind {
 			continue
@@ -396,6 +612,15 @@ func (m *Manager) List(kind string) []*Task {
 		if t.FinishedAt == nil {
 			qpos := m.queuePositionLocked(t)
 			applyProgressLocked(t, now, obsMap[t.ID], qpos)
+		}
+	}
+	if kind == "" || kind == "music" {
+		applyMusicQueueETAsLocked(m.tasks)
+	}
+	out := make([]*Task, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		if kind != "" && t.Kind != kind {
+			continue
 		}
 		out = append(out, m.cloneLocked(t))
 	}
@@ -430,6 +655,11 @@ func (m *Manager) queuePositionLocked(target *Task) int {
 
 // SetCustomStage sets a temporary pre-inference stage (e.g. prompt expansion) on a running task.
 func (m *Manager) SetCustomStage(id, stage, label, detail string, progress int) {
+	m.SetCustomStageWithETA(id, stage, label, detail, progress, -1)
+}
+
+// SetCustomStageWithETA sets a custom progress stage with a smooth countdown ETA in seconds.
+func (m *Manager) SetCustomStageWithETA(id, stage, label, detail string, progress, etaSec int) {
 	if id == "" {
 		return
 	}
@@ -444,6 +674,8 @@ func (m *Manager) SetCustomStage(id, stage, label, detail string, progress int) 
 	t.customLabel = label
 	t.customDetail = detail
 	t.customProgress = progress
+	t.customETASec = etaSec
+	t.customStageAt = now
 	applyProgressLocked(t, now, logObservation{}, 0)
 }
 
@@ -477,6 +709,8 @@ func (m *Manager) ClearCustomStage(id string) {
 	t.customLabel = ""
 	t.customDetail = ""
 	t.customProgress = 0
+	t.customETASec = -1
+	t.customStageAt = time.Time{}
 	if logPath != "" {
 		t.logOffset = offset
 	}
@@ -500,6 +734,43 @@ func (m *Manager) UpdateParams(id string, patch map[string]any) {
 	for k, v := range patch {
 		t.Params[k] = v
 	}
+}
+
+// CurrentLogSize returns the current byte size of the resolved log file for kind (0 if unconfigured/missing).
+func (m *Manager) CurrentLogSize(kind string) int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	logPath := m.resolveLogPathLocked(kind)
+	m.mu.RUnlock()
+	if logPath == "" {
+		return 0
+	}
+	fi, err := os.Stat(logPath)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+// ProbeLogProgress reads engine log bytes from offset and parses the latest tqdm progress entry.
+func (m *Manager) ProbeLogProgress(kind string, offset int64) (step, total int, rate string, etaSec int, found bool) {
+	if m == nil {
+		return 0, 0, "", -1, false
+	}
+	m.mu.RLock()
+	logPath := m.resolveLogPathLocked(kind)
+	m.mu.RUnlock()
+	raw, _, err := readLogTail(logPath, offset)
+	if err != nil || len(raw) == 0 {
+		return 0, 0, "", -1, false
+	}
+	sample := parseLatestTqdm(raw)
+	if !sample.Found {
+		return 0, 0, "", -1, false
+	}
+	return sample.Step, sample.TotalSteps, sample.StepRate, sample.ETASeconds, true
 }
 
 // Cancel requests cancellation of a queued or running task.
@@ -561,7 +832,7 @@ func isFinishedStatus(st string) bool {
 
 func isValidClearKind(kind string) bool {
 	switch kind {
-	case "", "z_image", "qwen_edit", "image", "video":
+	case "", "z_image", "qwen_edit", "image", "video", "recast", "music":
 		return true
 	default:
 		return false

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ type Expander struct {
 func New(llmBaseURL string) *Expander {
 	return &Expander{
 		llmBaseURL: strings.TrimRight(strings.TrimSpace(llmBaseURL), "/"),
-		client:     &http.Client{Timeout: expandRequestTimeout},
+		client:     &http.Client{Timeout: 120 * time.Second},
 	}
 }
 
@@ -250,4 +251,131 @@ func CleanPrompt(raw string) string {
 		}
 	}
 	return strings.Join(out, " ")
+}
+
+// BuildRecastFallbackPrompt returns a deterministic MiniMax-H3 Ref2VA English instruction when LLM is unavailable.
+func BuildRecastFallbackPrompt(userHint, clayMode string, hasKeyframe, keepAudio bool) string {
+	var b strings.Builder
+	b.WriteString("<Picture 1>: reference - exact facial identity, hairstyle, skin tone, and outfit of <Subject 1>.\n")
+	if hasKeyframe {
+		b.WriteString("<Picture 2>: reference - first-frame composition, wardrobe lighting integration, and environmental color tone for <Subject 1>.\n")
+	}
+	if clayMode == "full_clay" {
+		b.WriteString("<Video 1> (source video editing): strictly preserve the exact 3D body pose, movement trajectory, timing, and camera motion of the sculpted grey-white clay figure across all frames, transforming it into realistic <Subject 1> from <Picture 1> in cohesive cinematic lighting.\n\n")
+	} else if clayMode == "passthrough" {
+		b.WriteString("<Video 1> (source video editing): fully preserve the original camera framing, background environment, lighting, and exact actor motion trajectory while seamlessly replacing the original person with <Subject 1> from <Picture 1>.\n\n")
+	} else {
+		b.WriteString("<Video 1> (source video editing): preserve the original camera framing, background environment, lighting, and exact body pose, timing, and motion trajectory of the sculpted grey-white clay mannequin, replacing the clay figure seamlessly with photorealistic <Subject 1> from <Picture 1>.\n\n")
+	}
+	b.WriteString("detailed_description:\nThe target video is in realistic photographic cinematic film style. ")
+	if hasKeyframe {
+		b.WriteString("Opening from the composition and lighting of <Picture 2>, <Subject 1> from <Picture 1> ")
+	} else {
+		b.WriteString("<Subject 1> from <Picture 1> ")
+	}
+	b.WriteString("performs the exact continuous motion, head turn, posture, and pacing shown in <Video 1>. ")
+	b.WriteString("Natural facial proportions, expressive eyes, realistic fabric folds, hair physics, and ambient rim lighting match the surrounding scene seamlessly with zero morphing or artifacts.")
+	if strings.TrimSpace(userHint) != "" {
+		b.WriteString(" Additional direction: " + strings.TrimSpace(userHint))
+	}
+	if keepAudio {
+		b.WriteString("\n\noverall_soundscape:\nPreserve natural ambient atmosphere and environmental sound aligned with the motion.")
+	} else {
+		b.WriteString("\n\noverall_soundscape:\nSubtle natural ambient room tone and gentle clothing rustle synchronized with movement.")
+	}
+	return b.String()
+}
+
+// ExpandRecastPrompt uses Qwen3.8-27B vision-language capability to craft an H3 Ref2VA prompt from keyframes.
+func (e *Expander) ExpandRecastPrompt(
+	ctx context.Context,
+	userHint, clayMode string,
+	hasKeyframe, keepAudio bool,
+	origFramePNG, charRefBytes []byte,
+	charMime string,
+) (string, int64, error) {
+	started := time.Now()
+	fallback := BuildRecastFallbackPrompt(userHint, clayMode, hasKeyframe, keepAudio)
+	if e == nil || e.llmBaseURL == "" {
+		return fallback, 0, fmt.Errorf("未配置 LLM 服务")
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, expandRequestTimeout)
+	defer cancel()
+
+	var contentParts []map[string]any
+	if len(charRefBytes) > 0 {
+		mimeType := strings.TrimSpace(charMime)
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		contentParts = append(contentParts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(charRefBytes)},
+		})
+	}
+	if len(origFramePNG) > 0 {
+		contentParts = append(contentParts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(origFramePNG)},
+		})
+	}
+
+	sysPrompt := "You are an expert multimodal prompt engineer for MiniMax-H3 Ref2VA video character replacement. " +
+		"Given Image 1 (the target replacement character <Subject 1>, referred to as <Picture 1>) and Image 2 (the source video scene opening frame), " +
+		"write a concise, structured English prompt for MiniMax-H3 Ref2VA. Rules: " +
+		"1) Explicitly declare <Picture 1> as the identity, facial features, hair, and outfit reference of <Subject 1>. " +
+		(func() string {
+			if hasKeyframe {
+				return "2) Explicitly declare <Picture 2> as the opening-frame lighting and scene integration anchor for <Subject 1>. "
+			}
+			return ""
+		}()) +
+		"3) Declare <Video 1> as the motion, body pose, timing, and camera trajectory driver (replacing the clay mannequin / original subject with <Subject 1> while preserving the scene background and lighting). " +
+		"4) Describe <Subject 1>'s appearance from Image 1, the scene setting from Image 2, realistic fabric/hair dynamics, and synchronized ambient soundscape in 120-200 English words. " +
+		"5) Output ONLY the structured plain-text English prompt with <Picture 1> and <Video 1> tags; no Markdown fences or thinking."
+
+	userText := fmt.Sprintf("clay_mode=%s, keep_audio=%v, user_hint=%s", clayMode, keepAudio, strings.TrimSpace(userHint))
+	contentParts = append(contentParts, map[string]any{"type": "text", "text": userText})
+
+	payload := map[string]any{
+		"model": e.detectModel(reqCtx),
+		"messages": []map[string]any{
+			{"role": "system", "content": sysPrompt},
+			{"role": "user", "content": contentParts},
+		},
+		"temperature":          0.5,
+		"max_tokens":           512,
+		"stream":               false,
+		"chat_template_kwargs": map[string]any{"enable_thinking": false},
+	}
+	rawBody, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.llmBaseURL+"/v1/chat/completions", bytes.NewReader(rawBody))
+	if err != nil {
+		return fallback, time.Since(started).Milliseconds(), err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return fallback, time.Since(started).Milliseconds(), err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fallback, time.Since(started).Milliseconds(), fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil || len(out.Choices) == 0 {
+		return fallback, time.Since(started).Milliseconds(), fmt.Errorf("空扩写响应")
+	}
+	cleaned := CleanPrompt(out.Choices[0].Message.Content)
+	if cleaned == "" || !strings.Contains(cleaned, "<Video 1>") || !strings.Contains(cleaned, "<Picture 1>") {
+		return fallback, time.Since(started).Milliseconds(), nil
+	}
+	return cleaned, time.Since(started).Milliseconds(), nil
 }

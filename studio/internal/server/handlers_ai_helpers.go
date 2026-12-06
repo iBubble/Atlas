@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,13 +131,12 @@ func (s *Server) submitVideoTask(proj *storage.Project, node storage.DesignNode,
 
 	prompt := firstNonEmpty(req.Prompt, node.VideoPrompt, node.Description, node.Title)
 	dur := req.Duration
-	if dur <= 0 {
+	if dur == 0 {
 		dur = 5
+	} else if math.IsNaN(dur) || math.IsInf(dur, 0) || dur < 4 || dur > 15 {
+		return nil, fmt.Errorf("MiniMax-H3 视频时长必须在 4 至 15 秒之间")
 	}
-	fps := req.FPS
-	if fps <= 0 {
-		fps = 24
-	}
+	const fps = 24
 	turbo := strings.TrimSpace(req.TurboMode)
 	if turbo == "" || turbo == "default" {
 		turbo = "none"
@@ -159,16 +159,17 @@ func (s *Server) submitVideoTask(proj *storage.Project, node storage.DesignNode,
 	}
 
 	t := s.tasks.Submit("video", prompt, map[string]any{
-		"project_id": proj.ID,
-		"node_id":    node.ID,
-		"duration":   dur,
-		"steps":      steps,
-		"turbo_mode": turbo,
+		"project_id":   proj.ID,
+		"node_id":      node.ID,
+		"duration":     dur,
+		"steps":        steps,
+		"turbo_mode":   turbo,
+		"anti_liquify": req.AntiLiquify,
 	}, s.cfg.VideoTimeout, func(ctx context.Context) (map[string]any, error) {
 		resp, err := s.ai.GenerateH3Video(ctx, ai.H3VideoRequest{
 			Prompt: prompt, Duration: dur, FPS: fps, Steps: steps,
 			FlowShift: flowShift, AspectRatio: req.AspectRatio,
-			Seed: req.Seed, TurboMode: turbo, Refs: refs,
+			Seed: req.Seed, TurboMode: turbo, AntiLiquify: req.AntiLiquify, Refs: refs,
 		})
 		if err != nil {
 			return nil, err

@@ -3,9 +3,10 @@
   const S = () => window.STUDIO;
 
   const ui = {
-    nodeForm: {}, // nodeId -> { prompt, duration, fps, turbo_mode, steps, flow_shift, seed, first_frame_url, last_frame_url }
+    nodeForm: {}, // nodeId -> { prompt, duration, fps, turbo_mode, steps, flow_shift, seed, anti_liquify, first_frame_url, last_frame_url }
     batchTurbo: "default",
     batchDuration: 5,
+    batchAntiLiquify: false,
     batchRunning: false,
     batchProgress: null,
     nodeTasks: {}, // nodeId -> task
@@ -38,6 +39,7 @@
         flow_shift: 5,
         seed: -1,
         aspect_ratio: "16:9",
+        anti_liquify: false,
         first_frame_url: defaultFirst,
         last_frame_url: "",
       };
@@ -86,6 +88,10 @@
               <option value="5" ${Number(ui.batchDuration) === 5 ? "selected" : ""}>时长：5 秒</option>
               <option value="10" ${Number(ui.batchDuration) === 10 ? "selected" : ""}>时长：10 秒</option>
             </select>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+              <input id="batch-vid-anti-liquify" type="checkbox" ${ui.batchAntiLiquify ? "checked" : ""} />
+              <span>🛡️ 防液化高画质</span>
+            </label>
             <button id="btn-batch-videos" type="button" class="btn btn-primary" ${ui.batchRunning || designs.length === 0 ? "disabled" : ""}>
               ${ui.batchRunning ? "视频队列生成中..." : "一键批量生成全部视频"}
             </button>
@@ -191,8 +197,8 @@
               </select>
             </label>
             <label class="field-group">
-              <span>帧率 (FPS)</span>
-              <input type="number" class="input vid-param" data-field="fps" value="${form.fps}" min="12" max="60" />
+              <span>帧率 (固定 24 FPS)</span>
+              <input type="number" class="input" value="24" readonly disabled title="MiniMax-H3 模型原生输出帧率固定为 24 fps，不可更改" style="opacity:0.75;cursor:not-allowed" />
             </label>
           </div>
 
@@ -217,6 +223,10 @@
               <option value="1:1" ${form.aspect_ratio === "1:1" ? "selected" : ""}>1:1 方形</option>
               <option value="9:16" ${form.aspect_ratio === "9:16" ? "selected" : ""}>9:16 竖屏</option>
             </select>
+          </label>
+          <label class="field-group" style="display:flex;flex-direction:row;align-items:center;gap:8px;cursor:pointer">
+            <input type="checkbox" class="vid-param" data-field="anti_liquify" ${form.anti_liquify ? "checked" : ""} />
+            <span>🛡️ 开启防液化高画质优化（默认不勾选 · 极速 2–3 分钟；勾选后耗时显著增加）</span>
           </label>
 
           <label class="field-group">
@@ -286,7 +296,7 @@
       const payload = {
         prompt: form.prompt,
         duration: Number(form.duration) || 5,
-        fps: Number(form.fps) || 24,
+        fps: 24,
         turbo_mode: form.turbo_mode || "default",
         steps: form.turbo_mode === "fl2v_4step"
           ? ((Number(form.steps) === 4 || !Number(form.steps)) ? 5 : Number(form.steps))
@@ -294,6 +304,7 @@
         flow_shift: Number(form.flow_shift) || (form.turbo_mode === "fl2v_4step" ? 6 : 5),
         seed: Number(form.seed),
         aspect_ratio: form.aspect_ratio || "16:9",
+        anti_liquify: Boolean(form.anti_liquify),
         first_frame_url: form.first_frame_url,
         last_frame_url: form.last_frame_url || "",
       };
@@ -334,6 +345,7 @@
           duration,
           steps: turboMode === "fl2v_4step" ? 5 : 21,
           flow_shift: turboMode === "fl2v_4step" ? 6 : 5,
+          anti_liquify: Boolean(ui.batchAntiLiquify),
           only_missing: true,
         },
       });
@@ -392,6 +404,7 @@
     root.querySelector("#btn-back-step2")?.addEventListener("click", () => S().switchStep(2));
     root.querySelector("#batch-vid-turbo")?.addEventListener("change", (e) => { ui.batchTurbo = e.target.value; });
     root.querySelector("#batch-vid-duration")?.addEventListener("change", (e) => { ui.batchDuration = Number(e.target.value) || 5; });
+    root.querySelector("#batch-vid-anti-liquify")?.addEventListener("change", (e) => { ui.batchAntiLiquify = e.target.checked; });
     root.querySelector("#btn-batch-videos")?.addEventListener("click", () => runBatchVideos(project));
 
     root.querySelector("#btn-sync-to-editor")?.addEventListener("click", async () => {
@@ -426,7 +439,7 @@
       card.querySelectorAll(".vid-param").forEach((el) => {
         el.addEventListener("change", () => {
           const f = el.dataset.field;
-          form[f] = el.value;
+          form[f] = el.type === "checkbox" ? el.checked : el.value;
           if (f === "turbo_mode") {
             form.steps = el.value === "fl2v_4step" ? 5 : 21;
             form.flow_shift = el.value === "fl2v_4step" ? 6 : 5;
@@ -435,7 +448,9 @@
             render(project);
           }
         });
-        el.addEventListener("input", () => { form[el.dataset.field] = el.value; });
+        el.addEventListener("input", () => {
+          if (el.type !== "checkbox") form[el.dataset.field] = el.value;
+        });
       });
 
       card.querySelector(".btn-gen-single-vid")?.addEventListener("click", () => runSingleVideo(project, nodeId));

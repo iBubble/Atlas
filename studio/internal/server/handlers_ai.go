@@ -26,6 +26,7 @@ type videoGenParams struct {
 	FlowShift     float64 `json:"flow_shift"`
 	Seed          int64   `json:"seed"`
 	AspectRatio   string  `json:"aspect_ratio"`
+	AntiLiquify   bool    `json:"anti_liquify"`
 	FirstFrameURL string  `json:"first_frame_url"`
 	LastFrameURL  string  `json:"last_frame_url"`
 }
@@ -139,6 +140,7 @@ func (s *Server) handleGenerateVideosBatch(w http.ResponseWriter, r *http.Reques
 		FPS         int      `json:"fps"`
 		TurboMode   string   `json:"turbo_mode"`
 		FlowShift   float64  `json:"flow_shift"`
+		AntiLiquify bool     `json:"anti_liquify"`
 	}
 	_ = decodeJSON(w, r, &req)
 
@@ -157,10 +159,11 @@ func (s *Server) handleGenerateVideosBatch(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		t, subErr := s.submitVideoTask(proj, node, videoGenParams{
-			Duration:  req.Duration,
-			FPS:       req.FPS,
-			TurboMode: req.TurboMode,
-			FlowShift: req.FlowShift,
+			Duration:    req.Duration,
+			FPS:         req.FPS,
+			TurboMode:   req.TurboMode,
+			FlowShift:   req.FlowShift,
+			AntiLiquify: req.AntiLiquify,
 		})
 		if subErr != nil {
 			continue

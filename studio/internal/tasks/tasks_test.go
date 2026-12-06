@@ -114,3 +114,45 @@ func TestVideoTqdmLogProgressNoJumpAndFilter(t *testing.T) {
 
 	close(release)
 }
+
+func TestVideoSubmitZeroTimeoutAndQueueExclusion(t *testing.T) {
+	m := NewStudioManager(t.TempDir())
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+
+	// 1. 占用 npu67 信号量 80ms，大于 t2 的 50ms 执行超时；验证排队期间不消耗执行超时配额
+	t1 := m.Submit("video", "blocker", map[string]any{"duration": 5}, 0, func(ctx context.Context) (map[string]any, error) {
+		close(blockerStarted)
+		<-releaseBlocker
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	<-blockerStarted
+
+	t2 := m.Submit("video", "queued-after-blocker", map[string]any{"duration": 5}, 50*time.Millisecond, func(ctx context.Context) (map[string]any, error) {
+		time.Sleep(15 * time.Millisecond)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return map[string]any{"ok": true}, nil
+	})
+
+	time.Sleep(80 * time.Millisecond)
+	close(releaseBlocker)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s1, _ := m.Get(t1.ID)
+		s2, _ := m.Get(t2.ID)
+		if s1.Status == StatusSucceeded && s2.Status == StatusSucceeded {
+			return
+		}
+		if s1.Status == StatusFailed || s2.Status == StatusFailed || s2.Status == StatusCanceled {
+			t.Fatalf("期望两任务均成功完成（0超时+排队不计时）, 实际 t1=%s(%s) t2=%s(%s)", s1.Status, s1.Error, s2.Status, s2.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("等待任务完成超时")
+}

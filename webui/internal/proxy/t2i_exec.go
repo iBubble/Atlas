@@ -72,6 +72,9 @@ func (p *T2IProxy) execute(ctx context.Context, in t2iInput, params map[string]a
 	if v, err := strconv.ParseInt(in.Seed, 10, 64); err == nil && in.Seed != "" {
 		reqBody["seed"] = v
 	}
+	if loraPayload := buildLoraUpstreamPayload(in.Lora); loraPayload != nil {
+		reqBody["lora"] = loraPayload
+	}
 
 	rawReq, _ := json.Marshal(reqBody)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/images/generations", bytes.NewReader(rawReq))

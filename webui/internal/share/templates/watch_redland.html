@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>红土之上，再次相信爱 · AI 电影全片与制作档案馆</title>
+  <link rel="stylesheet" href="/watch/redland/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div>
+        <h1>《红土之上，再次相信爱》</h1>
+        <div class="badges">
+          <span class="badge">片长 14 分 09 秒</span>
+          <span class="badge">1344×768 · 24fps</span>
+          <span class="badge">AI 原创 6 乐章配乐</span>
+          <span class="badge">64 镜全分镜与原声展映 · 免登直达</span>
+        </div>
+      </div>
+      <div class="btns">
+        <a class="btn primary" href="/watch/redland/video.mp4?download=1" download="红土之上_再次相信爱_AI电影完整版.mp4">⬇ 下载完整版 (750MB)</a>
+        <button class="btn" id="copyBtn" type="button">复制分享链接</button>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="stage">
+        <video id="player" controls playsinline preload="metadata" poster="/watch/redland/poster.jpg">
+          <source src="/watch/redland/video.mp4" type="video/mp4">
+          您的浏览器暂不支持 HTML5 MP4 播放，请点击右上角下载观看。
+        </video>
+        <div class="bar">
+          <span class="now-txt" id="nowPlaying">当前章节：片头开场</span>
+          <div class="btns" id="speedBox">
+            <span class="muted-sm">倍速：</span>
+            <button class="btn" type="button" data-rate="0.75">0.75x</button>
+            <button class="btn active" type="button" data-rate="1">1.0x</button>
+            <button class="btn" type="button" data-rate="1.25">1.25x</button>
+            <button class="btn" type="button" data-rate="1.5">1.5x</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <h2><span>剧情分幕直达</span><span class="muted-sm">共 6 幕 · 64 镜</span></h2>
+        <div class="chaps" id="chapList">
+          <button class="chap on" type="button" data-sec="0"><span class="tm">00:00</span><span>片头开场</span></button>
+          <button class="chap" type="button" data-sec="8"><span class="tm">00:08</span><span>第一幕 · 霓虹之下，渐行渐远的梦</span></button>
+          <button class="chap" type="button" data-sec="143"><span class="tm">02:23</span><span>第二幕 · 大地调色盘与红土地小学</span></button>
+          <button class="chap" type="button" data-sec="306"><span class="tm">05:06</span><span>第三幕 · 风尘仆仆的快门声</span></button>
+          <button class="chap" type="button" data-sec="441"><span class="tm">07:21</span><span>第四幕 · 红泥狂飙：东川泥石流越野赛</span></button>
+          <button class="chap" type="button" data-sec="596"><span class="tm">09:56</span><span>第五幕 · 调色盘里的守护与心事</span></button>
+          <button class="chap" type="button" data-sec="712"><span class="tm">11:52</span><span>终章 · 红土之上，再次相信爱情</span></button>
+          <button class="chap" type="button" data-sec="823"><span class="tm">13:43</span><span>片尾 · 剧照相册与公益致敬</span></button>
+        </div>
+      </aside>
+    </section>
+
+    <section class="cards">
+      <div class="info-card">
+        <h3>四大核心表达</h3>
+        <p>讲好支教公益的平凡感人故事，铺展东川红土地调色盘的壮美，直击东川泥石流越野赛的狂野刺激，在风与光影中写出“再次相信爱情”的答案。</p>
+      </div>
+      <div class="info-card">
+        <h3>AI 多模态协同模型栈</h3>
+        <p>Qwen3.8-27B（视觉审片）· Z-Image-Turbo &amp; Qwen-Image-Edit-2511（一致换装与 64 镜关键帧）· MiniMax-H3 FL2VA（对口型台词）· YuE2-3B（6 首原创配乐）。</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>🎵 AI 原创电影原声带（YuE2-3B · 6 首）</h2>
+        <span class="muted-sm">点击即播（自动与主影片互斥暂停）· 支持 320kbps MP3 下载</span>
+      </div>
+      <div class="music-grid" id="musicGrid"></div>
+    </section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>🎞 64 镜全分镜关键帧与镜头脚本</h2>
+        <span class="muted-sm" id="shotCounter">加载分镜档案中…</span>
+      </div>
+      <div class="filters" id="shotFilters">
+        <button class="btn active" type="button" data-filter="all">全部 64 镜</button>
+        <button class="btn" type="button" data-filter="act1">第一幕</button>
+        <button class="btn" type="button" data-filter="act2">第二幕</button>
+        <button class="btn" type="button" data-filter="act3">第三幕</button>
+        <button class="chap-sep btn" type="button" data-filter="act4">第四幕</button>
+        <button class="btn" type="button" data-filter="act5">第五幕</button>
+        <button class="btn" type="button" data-filter="act6">终章</button>
+        <button class="btn" type="button" data-filter="dialogue">对口型台词镜</button>
+        <button class="btn" type="button" data-filter="narration">旁白镜</button>
+      </div>
+      <div class="shot-grid" id="shotGrid"></div>
+    </section>
+
+    <section class="section" id="tokenStatsSection">
+      <div class="sec-head">
+        <h2>📊 大模型算力与 Token 用量统计</h2>
+        <span class="muted-sm" id="tokenStatsMeta">正在加载算力统计…</span>
+      </div>
+      <div class="kpi-grid" id="tokenKpiGrid"></div>
+      <div class="table-wrap">
+        <table class="tok-table">
+          <thead>
+            <tr>
+              <th>模型与任务分工</th>
+              <th>运行环境</th>
+              <th class="num">调用次数</th>
+              <th class="num">输入 / 条件 Token</th>
+              <th class="num">输出 / 潜空间 Token</th>
+              <th class="num">合计 Token</th>
+              <th>占比</th>
+              <th>算力耗时 / 产出</th>
+            </tr>
+          </thead>
+          <tbody id="tokenTableBody"></tbody>
+          <tfoot id="tokenTableFoot"></tfoot>
+        </table>
+      </div>
+      <div class="tok-notes" id="tokenNotes"></div>
+    </section>
+  </div>
+
+  <div class="modal" id="shotModal" hidden>
+    <div class="modal-backdrop" id="modalCloseBg"></div>
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <button class="modal-x" id="modalCloseBtn" type="button" aria-label="关闭">✕</button>
+      <div class="modal-media">
+        <img id="mImg" alt="关键帧大图">
+        <div class="modal-nav">
+          <button class="btn" id="mPrev" type="button">← 上一镜</button>
+          <button class="btn primary" id="mJump" type="button">🎬 跳转正片本镜播放</button>
+          <button class="btn" id="mNext" type="button">下一镜 →</button>
+        </div>
+      </div>
+      <div class="modal-meta">
+        <div class="m-top" id="mMetaTop"></div>
+        <h3 id="mTitle"></h3>
+        <div class="m-tags" id="mTags"></div>
+        <div class="m-block"><h4>中文镜头脚本</h4><p id="mSummary"></p></div>
+        <div class="m-block" id="mSpeechWrap" hidden><h4 id="mSpeechLabel"></h4><p id="mSpeechText"></p></div>
+        <details class="m-details">
+          <summary>查看完整原始 AI 提示词（关键帧 + 音视频运镜）</summary>
+          <div class="prompt-box"><small>关键帧 Prompt：</small><p id="mKfPrompt"></p></div>
+          <div class="prompt-box"><small>音视频与口型 Prompt：</small><p id="mVidPrompt"></p></div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <script src="/watch/redland/app.js"></script>
+</body>
+</html>

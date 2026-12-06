@@ -55,22 +55,22 @@ func (m *Manager) Submit(kind, prompt string, params map[string]any, timeout tim
 		expectedTqdmTotal:     resolveExpectedTqdmTotal(kind, params),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	qCtx, qCancel := context.WithCancel(context.Background())
 	m.mu.Lock()
 	m.tasks[id] = t
-	m.cancels[id] = cancel
+	m.cancels[id] = qCancel
 	m.pruneLocked()
 	qinfo := m.queueInfoLocked(t, now)
 	applyProgressLocked(t, now, logObservation{}, qinfo)
 	snap := m.cloneLocked(t)
 	m.mu.Unlock()
 
-	go m.run(id, kind, ctx, cancel, fn)
+	go m.run(id, kind, qCtx, qCancel, timeout, fn)
 	return snap
 }
 
-func (m *Manager) run(id, kind string, ctx context.Context, cancel context.CancelFunc, fn Runner) {
-	defer cancel()
+func (m *Manager) run(id, kind string, qCtx context.Context, qCancel context.CancelFunc, timeout time.Duration, fn Runner) {
+	defer qCancel()
 	defer func() {
 		m.mu.Lock()
 		delete(m.cancels, id)
@@ -85,11 +85,18 @@ func (m *Manager) run(id, kind string, ctx context.Context, cancel context.Cance
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
-		case <-ctx.Done():
-			m.finish(id, StatusCanceled, nil, "任务在排队期间已取消或超时")
+		case <-qCtx.Done():
+			m.finish(id, StatusCanceled, nil, "任务在排队期间已取消")
 			return
 		}
 	}
+
+	execCtx := qCtx
+	var execCancel context.CancelFunc = func() {}
+	if timeout > 0 {
+		execCtx, execCancel = context.WithTimeout(qCtx, timeout)
+	}
+	defer execCancel()
 
 	m.mu.RLock()
 	logPath := m.resolveLogPathLocked(kind)
@@ -114,11 +121,11 @@ func (m *Manager) run(id, kind string, ctx context.Context, cancel context.Cance
 	}
 	m.mu.Unlock()
 
-	runCtx := context.WithValue(ctx, taskIDCtxKey{}, id)
+	runCtx := context.WithValue(execCtx, taskIDCtxKey{}, id)
 	res, err := fn(runCtx)
 	if err != nil {
 		st := StatusFailed
-		if ctx.Err() == context.Canceled {
+		if execCtx.Err() == context.Canceled {
 			st = StatusCanceled
 		}
 		m.finish(id, st, nil, err.Error())

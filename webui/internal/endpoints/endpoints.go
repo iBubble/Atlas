@@ -12,6 +12,7 @@ import (
 
 	"srvor-webui/internal/config"
 	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/status"
 )
 
@@ -24,30 +25,31 @@ type RouteSpec struct {
 
 // ModelEndpoint describes gateway + direct-access connection metadata and live status for one model backend.
 type ModelEndpoint struct {
-	ID               string      `json:"id"`
-	Name             string      `json:"name"`
-	Category         string      `json:"category"`
-	Protocol         string      `json:"protocol"`
-	GatewayPort      int         `json:"gateway_port"`
-	GatewayBasePath  string      `json:"gateway_base_path"`
-	APIKey           string      `json:"api_key"`
-	AuthMode         string      `json:"auth_mode"`
-	AuthHeaders      []string    `json:"auth_headers"`
-	AuthNote         string      `json:"auth_note"`
-	Routes           []RouteSpec `json:"routes"`
-	Port             int         `json:"port"`
-	BasePath         string      `json:"base_path"`
-	DirectAuthMode   string      `json:"direct_auth_mode"`
-	DirectAPIKeyHint string      `json:"direct_api_key_hint"`
-	DirectNote       string      `json:"direct_note"`
-	DirectRoutes     []RouteSpec `json:"direct_routes"`
-	DefaultModel     string      `json:"default_model"`
-	DetectedModels   []string    `json:"detected_models"`
-	Online           bool        `json:"online"`
-	State            string      `json:"state"`
-	LatencyMS        int64       `json:"latency_ms"`
-	Error            string      `json:"error,omitempty"`
-	Notes            []string    `json:"notes"`
+	ID               string           `json:"id"`
+	Name             string           `json:"name"`
+	Category         string           `json:"category"`
+	Protocol         string           `json:"protocol"`
+	GatewayPort      int              `json:"gateway_port"`
+	GatewayBasePath  string           `json:"gateway_base_path"`
+	APIKey           string           `json:"api_key"`
+	AuthMode         string           `json:"auth_mode"`
+	AuthHeaders      []string         `json:"auth_headers"`
+	AuthNote         string           `json:"auth_note"`
+	Routes           []RouteSpec      `json:"routes"`
+	Port             int              `json:"port"`
+	BasePath         string           `json:"base_path"`
+	DirectAuthMode   string           `json:"direct_auth_mode"`
+	DirectAPIKeyHint string           `json:"direct_api_key_hint"`
+	DirectNote       string           `json:"direct_note"`
+	DirectRoutes     []RouteSpec      `json:"direct_routes"`
+	DefaultModel     string           `json:"default_model"`
+	DetectedModels   []string         `json:"detected_models"`
+	AvailableLoras   []loras.LoraSpec `json:"available_loras,omitempty"`
+	Online           bool             `json:"online"`
+	State            string           `json:"state"`
+	LatencyMS        int64            `json:"latency_ms"`
+	Error            string           `json:"error,omitempty"`
+	Notes            []string         `json:"notes"`
 }
 
 // ProxyEndpoint describes the authenticated SRVOR WebUI unified gateway and login access key.
@@ -78,6 +80,7 @@ type Handler struct {
 	cfg      *config.Config
 	checker  *status.Checker
 	keyStore *keys.Store
+	loras    *loras.Registry
 }
 
 // NewHandler constructs an endpoints Handler backed by runtime config, live status checker, and key store.
@@ -87,6 +90,11 @@ func NewHandler(cfg *config.Config, checker *status.Checker, keyStore *keys.Stor
 		checker:  checker,
 		keyStore: keyStore,
 	}
+}
+
+// SetLoraRegistry 挂载动态 LoRA 注册中心以填充各底座可用 LoRA 清单。
+func (h *Handler) SetLoraRegistry(r *loras.Registry) {
+	h.loras = r
 }
 
 // HandleEndpoints serves GET /api/endpoints with strict no-store cache headers.

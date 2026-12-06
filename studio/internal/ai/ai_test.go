@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +64,8 @@ func TestZImageQwenEditAndH3VideoRequests(t *testing.T) {
 				t.Fatalf("双图模式缺少 frame_indices: %s", r.FormValue("extra_params"))
 			}
 			_, _ = w.Write([]byte("mock-mp4"))
+		default:
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -87,6 +90,32 @@ func TestZImageQwenEditAndH3VideoRequests(t *testing.T) {
 	})
 	if err != nil || string(vOut.VideoBytes) != "mock-mp4" {
 		t.Fatalf("H3-Video 调用异常: %v", err)
+	}
+}
+
+func TestH3VideoAntiLiquifyPropagation(t *testing.T) {
+	var seenExtras []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/videos/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseMultipartForm(4 << 20)
+		seenExtras = append(seenExtras, r.FormValue("extra_params"))
+		_, _ = w.Write([]byte("mock-mp4"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.URL, srv.URL, srv.URL, "/weights/turbo.safetensors", 10*time.Second)
+	ref := []RefImageFile{{Filename: "f.png", Data: []byte("PNG")}}
+	if _, err := c.GenerateH3Video(context.Background(), H3VideoRequest{Prompt: "default", Refs: ref}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GenerateH3Video(context.Background(), H3VideoRequest{Prompt: "anti", AntiLiquify: true, Refs: ref}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenExtras) != 2 || strings.Contains(seenExtras[0], "anti_liquify") || !strings.Contains(seenExtras[1], `"anti_liquify":true`) {
+		t.Fatalf("anti_liquify 透传异常: %+v", seenExtras)
 	}
 }
 
@@ -146,5 +175,116 @@ func TestAnalyzeBatchingOver8Pages(t *testing.T) {
 	}
 	if strings.Count(res.Designs[1].VideoPrompt, "无文字、无水印、无人物") != 1 {
 		t.Fatalf("video_prompt 末尾后缀不应重复拼接: %q", res.Designs[1].VideoPrompt)
+	}
+}
+
+func TestH3VideoEnforcesFixedFPSAndDuration(t *testing.T) {
+	var calls atomic.Int32
+	var gotFPS atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/videos/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		_ = r.ParseMultipartForm(4 << 20)
+		gotFPS.Store(r.FormValue("fps"))
+		_, _ = w.Write([]byte("mock-mp4"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.URL, srv.URL, srv.URL, "/weights/turbo.safetensors", 10*time.Second)
+	ref := []RefImageFile{{Filename: "f.png", Data: []byte("PNG")}}
+	if _, err := c.GenerateH3Video(context.Background(), H3VideoRequest{
+		Prompt: "fps test", FPS: 30, Duration: 5, Refs: ref,
+	}); err != nil {
+		t.Fatalf("GenerateH3Video 意外失败: %v", err)
+	}
+	if fps, _ := gotFPS.Load().(string); fps != "24" {
+		t.Fatalf("期望强制固定 fps=24, 实际收到 %q", fps)
+	}
+	for _, badDur := range []float64{2, 20} {
+		if _, err := c.GenerateH3Video(context.Background(), H3VideoRequest{
+			Prompt: "bad dur", Duration: badDur, Refs: ref,
+		}); err == nil {
+			t.Fatalf("duration=%.1f 应当被拦截报错", badDur)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("非法 duration 不应触发上游请求, 实际调用次数 %d", calls.Load())
+	}
+}
+
+func TestNewClientZeroTimeoutAllowsUnlimitedWait(t *testing.T) {
+	c := NewClient("http://127.0.0.1:1", "http://127.0.0.1:1", "http://127.0.0.1:1", "http://127.0.0.1:1", "", 0)
+	if c.HTTPClient.Timeout != 0 {
+		t.Fatalf("期望 timeout=0 时保持无总超时限制, 实际 %v", c.HTTPClient.Timeout)
+	}
+}
+
+func TestH3VideoAsyncSuccessAndFailure(t *testing.T) {
+	origInterval := h3VideoPollInterval
+	h3VideoPollInterval = 10 * time.Millisecond
+	defer func() { h3VideoPollInterval = origInterval }()
+
+	var polls atomic.Int32
+	var deletedID atomic.Value
+	var failMode atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/videos":
+			id := "studio_vid_ok"
+			if failMode.Load() {
+				id = "studio_vid_fail"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": "queued"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/studio_vid_ok":
+			w.Header().Set("Content-Type", "application/json")
+			if polls.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "studio_vid_ok", "status": "in_progress"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "studio_vid_ok", "status": "completed", "inference_time_s": 1950.25, "peak_memory_mb": 29800.5,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/studio_vid_ok/content":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("STUDIO_ASYNC_MP4"))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/studio_vid_fail":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "studio_vid_fail", "status": "failed", "error": map[string]any{"code": 500, "message": "cuda oom"},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/videos/"):
+			deletedID.Store(strings.TrimPrefix(r.URL.Path, "/v1/videos/"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.URL, srv.URL, srv.URL, "/weights/turbo.safetensors", 0)
+	ref := []RefImageFile{{Filename: "f.png", Data: []byte("PNG")}}
+	res, err := c.GenerateH3Video(context.Background(), H3VideoRequest{Prompt: "async ok", Refs: ref})
+	if err != nil {
+		t.Fatalf("异步视频请求失败: %v", err)
+	}
+	if string(res.VideoBytes) != "STUDIO_ASYNC_MP4" || res.InferenceTimeS != "1950.250" {
+		t.Fatalf("异步视频响应异常: %+v", res)
+	}
+	if got, _ := deletedID.Load().(string); got != "studio_vid_ok" {
+		t.Fatalf("期望清理 studio_vid_ok, 实际 %q", got)
+	}
+
+	failMode.Store(true)
+	_, err = c.GenerateH3Video(context.Background(), H3VideoRequest{Prompt: "async fail", Refs: ref})
+	if err == nil || !strings.Contains(err.Error(), "cuda oom") {
+		t.Fatalf("期望异步失败返回 cuda oom, 实际: %v", err)
+	}
+	if got, _ := deletedID.Load().(string); got != "studio_vid_fail" {
+		t.Fatalf("失败后期望清理 studio_vid_fail, 实际 %q", got)
 	}
 }

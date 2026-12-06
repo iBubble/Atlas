@@ -61,6 +61,55 @@ func (c *Controller) GetStatus(ctx context.Context) Status {
 	return st
 }
 
+// GetTelemetry 以有界超时向宿主机 switchd GET /telemetry 拉取缓存的硬件遥测快照，离线或 404 时优雅降级。
+func (c *Controller) GetTelemetry(ctx context.Context) HostTelemetry {
+	fallback := HostTelemetry{
+		Available: false,
+		NPUs:      []NPUCardInfo{},
+	}
+	if c == nil || c.baseURL == "" {
+		fallback.Error = "未配置切换服务地址"
+		return fallback
+	}
+	tok, err := c.readToken()
+	if err != nil {
+		fallback.Error = err.Error()
+		return fallback
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+"/telemetry", nil)
+	if err != nil {
+		fallback.Error = err.Error()
+		return fallback
+	}
+	req.Header.Set("X-Switch-Token", tok)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		fallback.Error = "宿主机遥测采集暂不可达"
+		return fallback
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		fallback.Error = fmt.Sprintf("宿主机遥测返回 HTTP %d", resp.StatusCode)
+		return fallback
+	}
+
+	var out HostTelemetry
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&out); err != nil {
+		fallback.Error = "宿主机遥测数据解析失败"
+		return fallback
+	}
+	if out.NPUs == nil {
+		out.NPUs = []NPUCardInfo{}
+	}
+	return out
+}
+
 // HandleStatus serves GET /api/npu5/status with Cache-Control: no-store.
 func (c *Controller) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

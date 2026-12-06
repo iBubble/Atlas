@@ -338,3 +338,29 @@ func TestQueuePositionAndConcurrentHTTPAPI(t *testing.T) {
 	close(release3)
 	waitTaskStatus(t, mgr, t3.ID, StatusSucceeded)
 }
+
+func TestCurrentLogSizeAndProbeLogProgress(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "h3_video.log")
+	appendFile(t, logPath, "init engine ok\n")
+
+	mgr := NewManager(map[string]int{"video": 1})
+	mgr.SetLogsDir(dir)
+
+	off := mgr.CurrentLogSize("video")
+	if off <= 0 {
+		t.Fatalf("expected positive log size, got %d", off)
+	}
+	if _, _, _, _, found := mgr.ProbeLogProgress("video", off); found {
+		t.Fatalf("expected no tqdm progress yet from offset")
+	}
+
+	appendFile(t, logPath, "\r 38%|███▊      | 3/8 [02:40<04:26, 53.30s/it]\n")
+	step, total, rate, etaSec, found := mgr.ProbeLogProgress("video", off)
+	if !found || step != 3 || total != 8 || rate != "53.3s/步" || etaSec != 266 {
+		t.Fatalf("unexpected probed tqdm: found=%v step=%d/%d rate=%q eta=%d", found, step, total, rate, etaSec)
+	}
+	if got := mgr.CurrentLogSize("missing_kind"); got != 0 {
+		t.Fatalf("expected 0 for unconfigured kind, got %d", got)
+	}
+}

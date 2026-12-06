@@ -40,6 +40,7 @@ SRVOR_SUBTITLE_URL=http://127.0.0.1:29196
 SRVOR_SWITCHD_URL=http://127.0.0.1:29195
 SRVOR_TURBO_FL2V_PATH=/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors
 SRVOR_TURBO_REF2V_PATH=/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors
+SRVOR_LORAS_DIR=/mnt/data/srvor/weights/loras
 EOF
   chown root:root "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
@@ -66,11 +67,16 @@ docker run -d \
   -e "SRVOR_Z_IMAGE_URL=${SRVOR_Z_IMAGE_URL:-http://127.0.0.1:29103}" \
   -e "SRVOR_QWEN_EDIT_URL=${SRVOR_QWEN_EDIT_URL:-http://127.0.0.1:29105}" \
   -e "SRVOR_IMAGE_URL=${SRVOR_IMAGE_URL:-http://127.0.0.1:29106}" \
+  -e "SRVOR_VOICECLONE_URL=${SRVOR_VOICECLONE_URL:-http://127.0.0.1:29110}" \
   -e "SRVOR_SUBTITLE_URL=${SRVOR_SUBTITLE_URL:-http://127.0.0.1:29196}" \
   -e "SRVOR_SWITCHD_URL=${SRVOR_SWITCHD_URL:-http://127.0.0.1:29195}" \
+  -e "SRVOR_LORAS_DIR=${SRVOR_LORAS_DIR:-/mnt/data/srvor/weights/loras}" \
   -v "${OUTPUTS_DIR}:/app/outputs" \
+  -v "/usr/share/fonts/custom-art:/app/art-fonts:ro" \
   -v "${DATA_DIR}:/app/data" \
   -v "${LOGS_DIR}:/app/logs:ro" \
+  -v "/mnt/data/srvor/weights/loras:/mnt/data/srvor/weights/loras:ro" \
+  -v "/mnt/data/srvor/weights/Minimax-h3-Turbo:/mnt/data/srvor/weights/Minimax-h3-Turbo:ro" \
   "${IMAGE_NAME}" >/dev/null
 
 for i in $(seq 1 15); do

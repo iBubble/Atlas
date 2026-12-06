@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"srvor-webui/internal/gallery"
+	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/tasks"
 )
 
@@ -24,6 +27,7 @@ type I2IProxy struct {
 	client   *http.Client
 	tasks    *tasks.Manager
 	store    *gallery.Store
+	loras    atomic.Pointer[loras.Registry]
 }
 
 // NewI2IProxy constructs an I2IProxy backed by the shared NPU 5 task manager and gallery store.
@@ -31,11 +35,16 @@ func NewI2IProxy(baseURL string, maxBytes int64, timeout time.Duration, tm *task
 	return &I2IProxy{
 		baseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		maxBytes: maxBytes,
-		timeout:  timeout,
-		client:   &http.Client{Timeout: timeout},
+		timeout:  max(0, timeout),
+		client:   newUpstreamHTTPClient(timeout),
 		tasks:    tm,
 		store:    store,
 	}
+}
+
+// SetLoraRegistry 挂载动态 LoRA 注册中心。
+func (p *I2IProxy) SetLoraRegistry(r *loras.Registry) {
+	p.loras.Store(r)
 }
 
 // HandleSubmit accepts POST /api/i2i/tasks (multipart/form-data, 1-4 reference images) and queues editing.
@@ -81,6 +90,11 @@ func (p *I2IProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 		seedAuto = true
 	}
 	stepsRaw := strings.TrimSpace(r.FormValue("num_inference_steps"))
+	resolvedLora, err := resolveProxyLora(p.loras.Load(), keys.TargetI2I, r.FormValue("lora_id"), r.FormValue("lora_scale"), nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 
 	metaParams := map[string]any{
 		"mode":            "i2i",
@@ -95,14 +109,15 @@ func (p *I2IProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 	if stepsRaw != "" {
 		metaParams["num_inference_steps"] = stepsRaw
 	}
+	applyLoraMeta(metaParams, resolvedLora)
 
 	task := p.tasks.Submit("qwen_edit", prompt, metaParams, p.timeout, func(ctx context.Context) (map[string]any, error) {
-		return p.execute(ctx, prompt, size, outFmt, seedRaw, stepsRaw, refs, metaParams)
+		return p.execute(ctx, prompt, size, outFmt, seedRaw, stepsRaw, refs, resolvedLora, metaParams)
 	})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
-func (p *I2IProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, refs []uploadedFile, params map[string]any) (map[string]any, error) {
+func (p *I2IProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, refs []uploadedFile, lora *resolvedProxyLora, params map[string]any) (map[string]any, error) {
 	started := time.Now()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -119,6 +134,10 @@ func (p *I2IProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw, s
 	}
 	if v, err := strconv.Atoi(stepsRaw); err == nil && v > 0 {
 		_ = mw.WriteField("num_inference_steps", strconv.Itoa(v))
+	}
+	if loraPayload := buildLoraUpstreamPayload(lora); loraPayload != nil {
+		loraJSON, _ := json.Marshal(loraPayload)
+		_ = mw.WriteField("lora", string(loraJSON))
 	}
 	for _, rf := range refs {
 		part, err := createMediaPart(mw, "image", rf.Name, rf.ContentType)

@@ -4,6 +4,7 @@
   const API_TABS = [
     { id: "llm", title: "多模态对话", sub: "Qwen3.8-27B", modelIds: ["llm"], includeProxy: false },
     { id: "image", title: "图像模型", sub: "文生图 · 图生图 · 4K 精绘", modelIds: ["t2i", "i2i", "image"], includeProxy: false },
+    { id: "music", title: "音乐创作（YuE2-3B）", sub: "全曲生成 · ABC 乐谱 · SheetSage2 转谱", modelIds: ["music"], includeProxy: false },
     { id: "video", title: "音视频与统一代理", sub: "MiniMax-H3 · WebUI 代理", modelIds: ["video"], includeProxy: true },
   ];
 
@@ -16,13 +17,14 @@
     data: null,
     activeTab: resolveInitialTab(),
     hostMode: "current",
-    reveal: { llm: false, t2i: false, i2i: false, image: false, video: false, webui: false },
+    reveal: { llm: false, t2i: false, i2i: false, image: false, video: false, music: false, webui: false },
     editingTarget: null,
     editDraft: "",
     editError: "",
     savingTarget: null,
-    langByCard: { llm: "curl", t2i: "curl", i2i: "curl", image: "curl", video: "curl", webui: "curl" },
-    openExamples: { llm: true, t2i: true, i2i: true, image: true, video: true, webui: true },
+    langByCard: { llm: "curl", t2i: "curl", i2i: "curl", image: "curl", video: "curl", music: "curl", webui: "curl" },
+    openExamples: { llm: true, t2i: true, i2i: true, image: true, video: true, music: true, webui: true },
+    openLoras: { t2i: true, i2i: true, image: true, video: true },
   };
 
   function currentHost() {
@@ -123,12 +125,17 @@ for chunk in resp:
 
     if (model.id === "t2i") {
       if (lang === "python") {
-        return `import base64
+        return `import base64, requests
 from openai import OpenAI
+
+# 1. 查询适用 LoRA 清单：GET /v1/t2i/loras
+loras = requests.get("${gwURL}/loras", headers={"Authorization": "Bearer ${keyVal}"}, timeout=10).json()
+print("可用 LoRA:", [x["id"] for x in loras.get("data", [])])
 
 client = OpenAI(base_url="${gwURL}", api_key="${keyVal}")
 
 # Z-Image-Turbo 缺省会自动注入 num_inference_steps=9, guidance_scale=0.0
+# 如需挂载 LoRA，可在 extra_body 中追加 "lora": {"id": "<lora_id>", "scale": 0.8}
 resp = client.images.generate(
     model="${modelId}",
     prompt="杭州西湖断桥残雪，清晨薄雾与金色朝霞，电影级写实摄影",
@@ -138,7 +145,11 @@ resp = client.images.generate(
 )
 open("zimg_out.png", "wb").write(base64.b64decode(resp.data[0].b64_json))`;
       }
-      return `# Z-Image-Turbo 原生中文极速文生图（默认 9 步、guidance_scale=0.0，约 4 秒出图）
+      return `# 1. 查询适用 LoRA 清单（含 id、作用说明与推荐权重）
+curl -sS ${gwURL}/loras -H "Authorization: Bearer ${keyVal}"
+
+# 2. Z-Image-Turbo 原生中文极速文生图（默认 9 步、guidance_scale=0.0，约 4 秒出图）
+# 挂载 LoRA 可在 JSON 中追加 "lora":{"id":"<lora_id>","scale":0.8}（或完整 name + local_path）
 curl -sS ${gwURL}/images/generations \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyVal}" \\
@@ -147,11 +158,17 @@ curl -sS ${gwURL}/images/generations \\
 
     if (model.id === "i2i") {
       if (lang === "python") {
-        return `import base64, requests
+        return `import base64, json, requests
 
+headers = {"Authorization": "Bearer ${keyVal}"}
+# 1. 查询适用 LoRA 清单（获取 id、local_path 与推荐权重）
+loras = requests.get("${gwURL}/loras", headers=headers, timeout=10).json()
+print("可用 LoRA:", [x["id"] for x in loras.get("data", [])])
+
+# 2. 发起图生图编辑（multipart/form-data；挂载 LoRA 可追加 data["lora"] = json.dumps({"name": "<id>", "local_path": "<local_path>", "scale": 0.9})）
 resp = requests.post(
     "${gwURL}/images/edits",
-    headers={"Authorization": "Bearer ${keyVal}"},
+    headers=headers,
     data={"model": "${modelId}", "prompt": "保留人物主体，将背景替换为黄昏暖光海滩", "response_format": "b64_json"},
     files=[("image", ("ref1.png", open("ref1.png", "rb"), "image/png"))],
     timeout=300,
@@ -159,7 +176,11 @@ resp = requests.post(
 resp.raise_for_status()
 open("qedit_out.png", "wb").write(base64.b64decode(resp.json()["data"][0]["b64_json"]))`;
       }
-      return `# Qwen-Image-Edit-2511 常驻图生图（支持 1~4 张参考图 multipart/form-data）
+      return `# 1. 查询适用 LoRA 清单（含 local_path 与触发词）
+curl -sS ${gwURL}/loras -H "Authorization: Bearer ${keyVal}"
+
+# 2. Qwen-Image-Edit-2511 常驻图生图（支持 1~4 张参考图 multipart/form-data）
+# 挂载 LoRA 可追加：-F 'lora={"name":"<id>","local_path":"<local_path>","scale":0.9}'
 curl -sS ${gwURL}/images/edits \\
   -H "Authorization: Bearer ${keyVal}" \\
   -F "model=${modelId}" \\
@@ -170,12 +191,17 @@ curl -sS ${gwURL}/images/edits \\
 
     if (model.id === "image") {
       if (lang === "python") {
-        return `import base64
+        return `import base64, requests
 from openai import OpenAI
+
+# 1. 查询适用 LoRA 清单：GET /v1/image/loras
+loras = requests.get("${gwURL}/loras", headers={"Authorization": "Bearer ${keyVal}"}, timeout=10).json()
+print("可用 LoRA:", [x["id"] for x in loras.get("data", [])])
 
 client = OpenAI(base_url="${gwURL}", api_key="${keyVal}")
 
 # 注意：省略 negative_prompt 及非 1.0 的 guidance_scale
+# 文生图挂载 LoRA 可在 extra_body 追加 "lora": {"id": "<lora_id>", "scale": 0.8}；多图 edits 表单传 lora JSON 字符串
 resp = client.images.generate(
     model="${modelId}",
     prompt="现代玻璃幕墙科技园区，黄昏暖光，超精细建筑摄影细节",
@@ -185,16 +211,98 @@ resp = client.images.generate(
 )
 open("output.png", "wb").write(base64.b64decode(resp.data[0].b64_json))`;
       }
-      return `# 文生图（省略 negative_prompt 及非 1.0 的 guidance_scale）
+      return `# 1. 查询适用 LoRA 清单（含 local_path 与适用说明）
+curl -sS ${gwURL}/loras -H "Authorization: Bearer ${keyVal}"
+
+# 2. 文生图（省略 negative_prompt 及非 1.0 的 guidance_scale；可加 "lora":{"id":"<lora_id>","scale":0.8}）
 curl -sS ${gwURL}/images/generations \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyVal}" \\
   -d '{"model":"${modelId}","prompt":"现代玻璃幕墙科技园区，黄昏暖光","size":"1024x1024","response_format":"b64_json","output_format":"png"}'
 
-# 多图参考编辑（multipart/form-data，最多 16 张参考图）
+# 3. 多图参考编辑（multipart/form-data，最多 16 张参考图；可加 -F 'lora={"name":"<id>","local_path":"<local_path>","scale":0.8}'）
 curl -sS ${gwURL}/images/edits \\
   -H "X-API-Key: ${keyVal}" \\
   -F "prompt=将 Picture 1 调整为夜景霓虹风格" -F "size=1024x1024" -F "image=@ref1.png"`;
+    }
+
+    if (model.id === "music") {
+      if (lang === "python") {
+        return `import base64, requests
+
+base = "${gwURL}"
+headers = {"Authorization": "Bearer ${keyVal}"}
+
+# 1. 原创歌曲生成（POST /v1/music/generations）
+resp = requests.post(
+    f"{base}/generations",
+    headers=headers,
+    json={
+        "model": "${modelId}",
+        "style": "cinematic mandopop ballad, warm piano and strings, expressive female vocal, 86 bpm",
+        "lyrics": "[verse]\\n微风拂过夜色中的海港\\n[chorus]\\n星光落在你眼眸里闪亮",
+        "cot": "full",
+        "response_format": "json",
+    },
+    timeout=1800,
+)
+resp.raise_for_status()
+data = resp.json()
+open("yue2_song.flac", "wb").write(base64.b64decode(data["audio_b64"]))
+
+# 2. 先生成可编辑 ABC 乐谱（POST /v1/music/plan）
+plan = requests.post(
+    f"{base}/plan",
+    headers=headers,
+    json={"style": "indie folk acoustic guitar, warm vocal", "lyrics": "[verse]\\n清晨阳光洒满窗台", "cot": "full"},
+    timeout=300,
+).json()
+print("ABC 乐谱:\\n", plan["abc"])
+
+# 3. SheetSage2 上传音频转谱（POST /v1/music/transcribe）
+with open("reference.mp3", "rb") as f:
+    tr = requests.post(f"{base}/transcribe", headers=headers, files={"audio": ("reference.mp3", f, "audio/mpeg")}, timeout=300).json()
+print("识别曲速/调性:", tr.get("tempo"), tr.get("key"))
+
+# 4. OpenAI Audio 兼容接口（POST /v1/music/audio/speech）
+speech = requests.post(
+    f"{base}/audio/speech",
+    headers=headers,
+    json={"model": "${modelId}", "instructions": "upbeat synthwave pop", "input": "[chorus]\\n霓虹夜空下奔跑向前", "response_format": "mp3"},
+    timeout=1800,
+)
+speech.raise_for_status()
+open("yue2_speech.mp3", "wb").write(speech.content)`;
+      }
+      return `# 1. 生成全曲（直接流式输出 48kHz FLAC，支持 response_format=json|flac|wav|mp3）
+curl -sS -X POST ${gwURL}/generations \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyVal}" \\
+  -d '{
+    "model": "${modelId}",
+    "style": "cinematic mandopop ballad, warm piano and strings, expressive female vocal",
+    "lyrics": "[verse]\\n微风拂过夜色中的海港\\n[chorus]\\n星光落在你眼眸里闪亮",
+    "cot": "full",
+    "response_format": "flac"
+  }' -o yue2_song.flac
+
+# 2. 两步作曲：仅生成可编辑 ABC 乐谱
+curl -sS -X POST ${gwURL}/plan \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyVal}" \\
+  -d '{"style":"indie folk acoustic guitar","lyrics":"[verse]\\n清晨阳光洒满窗台","cot":"full"}'
+
+# 3. SheetSage2 上传参考音频自动转谱（支持 mp3/wav/flac/m4a）
+curl -sS -X POST ${gwURL}/transcribe \\
+  -H "Authorization: Bearer ${keyVal}" \\
+  -F "audio=@reference.mp3"
+
+# 4. OpenAI Audio 兼容接口（input=歌词，instructions=风格）
+curl -sS -X POST ${gwURL}/audio/speech \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyVal}" \\
+  -d '{"model":"${modelId}","instructions":"upbeat synthwave pop","input":"[chorus]\\n霓虹夜空下奔跑向前","response_format":"mp3"}' \\
+  -o yue2_speech.mp3`;
     }
 
     const fl2vPath = (ui.data && ui.data.defaults && ui.data.defaults.turbo_fl2v_path)
@@ -204,7 +312,13 @@ curl -sS ${gwURL}/images/edits \\
 
 headers = {"Authorization": "Bearer ${keyVal}"}
 print(requests.get("${gwURL}/models", headers=headers, timeout=10).json())
+# 查询适用 LoRA 清单（含社区 PEFT LoRA 的 id、local_path 与推荐权重）
+print(requests.get("${gwURL}/loras", headers=headers, timeout=10).json())
 
+# 注意：MiniMax-H3 不支持 /chat/completions；fps 固定为 24，duration 范围为 4–15 秒；单次请求最多激活 1 个 LoRA
+# 如需启用社区 LoRA 或 Turbo LoRA，可在 data 中传 "lora": json.dumps({"name": "<id>", "local_path": "<local_path>", "scale": 1.0})
+# 公网大文件、15s 长时长或开启 anti_liquify 时推荐异步三步接口（无同步超时限制）：
+# 1) POST ${gwURL}/videos -> 2) 轮询 GET ${gwURL}/videos/{video_id} -> 3) GET ${gwURL}/videos/{video_id}/content
 resp = requests.post(
     "${gwURL}/videos/sync",
     headers=headers,
@@ -214,12 +328,17 @@ resp = requests.post(
         "aspect_ratio": "16:9", "short_edge": "768",
         "extra_params": json.dumps({"task": "t2va", "duration": 5.0, "audio_flow_shift": 3.0, "sampler_mode": "res_multistep"}),
     },
-    timeout=1800,
+    timeout=14400,
 )
 resp.raise_for_status()
 open("output.mp4", "wb").write(resp.content)`;
     }
-    return `# T2VA 文生音视频（multipart/form-data，直接返回带声 MP4）
+    return `# 切勿调用 /chat/completions；fps 固定为 24，duration 范围为 4–15 秒；公网大文件或长任务推荐异步模式：
+# 1) POST ${gwURL}/videos  2) GET ${gwURL}/videos/{video_id}  3) GET ${gwURL}/videos/{video_id}/content
+# 查询适用 LoRA 清单（获取社区 PEFT LoRA 的 id 与 local_path）：
+curl -sS ${gwURL}/loras -H "Authorization: Bearer ${keyVal}"
+
+# T2VA 文生音视频（multipart/form-data，同步直接返回带声 MP4）
 curl -sS -X POST ${gwURL}/videos/sync \\
   -H "Authorization: Bearer ${keyVal}" \\
   -F "prompt=海浪拍打礁石的日落海岸，海风与海鸥鸣叫" \\
@@ -227,8 +346,11 @@ curl -sS -X POST ${gwURL}/videos/sync \\
   -F 'extra_params={"task":"t2va","duration":5.0,"audio_flow_shift":3.0,"sampler_mode":"res_multistep"}' \\
   -o output.mp4
 
-# FL2VA + Turbo 4 步 LoRA 加速附加参数：
-# -F "input_reference=@first_frame.png" -F "num_inference_steps=5" -F "flow_shift=6" -F 'lora={"name":"turbo4","local_path":"${fl2vPath}"}'`;
+# 挂载 LoRA（单次请求最多激活 1 个 LoRA：Turbo 加速或社区增强二选一）：
+# 社区 PEFT LoRA：-F 'lora={"name":"<id>","local_path":"<local_path>","scale":1.0}'
+# FL2VA + Turbo 4 步加速：-F "input_reference=@first_frame.png" -F "num_inference_steps=5" -F "flow_shift=6" -F 'lora={"name":"turbo4","local_path":"${fl2vPath}"}'
+# 开启防液化高画质优化（默认关闭走极速；人物大幅动作出现液化时可加 "anti_liquify":true，耗时将明显增加）：
+# -F 'extra_params={"task":"t2va","duration":5.0,"audio_flow_shift":3.0,"sampler_mode":"res_multistep","anti_liquify":true}'`;
   }
 
   function buildProxySnippet(proxy, lang, revealPlain) {
@@ -248,7 +370,7 @@ resp = requests.post(
 )
 print(resp.json())`;
     }
-    return `# 查询三模型实时状态
+    return `# 查询六大模型实时状态
 curl -sS ${origin}/api/status -H "Authorization: Bearer ${keyVal}"
 
 # 也可使用 X-Access-Key 请求头
@@ -295,6 +417,82 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
       <div class="api-edit-hint">保存后原子持久化至服务端 0600 密钥文件，毫秒级热生效（无需重启 NPU 模型）。</div>
       ${ui.editError ? `<div class="form-error">${esc(ui.editError)}</div>` : ""}
     </div>`;
+  }
+
+  function resolveModelLoras(model) {
+    const raw = Array.isArray(model?.available_loras)
+      ? model.available_loras
+      : ((state.lorasByTarget && state.lorasByTarget[model?.id]) || []);
+    return raw.filter(item => item && item.id && item.enabled !== false);
+  }
+
+  function numOrFallback(v, fb) {
+    return (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : fb;
+  }
+
+  function buildLoraParamJSON(item) {
+    const scale = numOrFallback(item?.recommended_scale, 1.0);
+    const localPath = item?.local_path || item?.host_path || "";
+    if (localPath) {
+      return JSON.stringify({ name: item.id, local_path: localPath, scale });
+    }
+    return JSON.stringify({ id: item?.id || "", scale });
+  }
+
+  function renderLoraSection(model, gwURL) {
+    if (!["t2i", "i2i", "image", "video"].includes(model.id)) return "";
+    const list = resolveModelLoras(model);
+    const endpointsHtml = `<div class="api-lora-endpoints">
+      <div class="api-route-row">
+        <span class="api-method api-method-get">GET</span>
+        <span class="api-route-path">/v1/${esc(model.id)}/loras</span>
+        <span class="api-route-desc">查询当前底座适用 LoRA 清单与参数</span>
+        <button type="button" class="btn btn-sm btn-ghost" data-act="copy" data-kind="loras-url" data-target="${esc(model.id)}">复制地址</button>
+      </div>
+      <div class="api-route-row">
+        <span class="api-method api-method-get">GET</span>
+        <span class="api-route-path">/v1/${esc(model.id)}/models</span>
+        <span class="api-route-desc">查询模型列表及内嵌 available_loras 字段</span>
+      </div>
+    </div>`;
+    const listHtml = list.length ? `<div class="api-lora-list">${list.map(item => {
+      const kindLabel = item.kind === "turbo" ? "Turbo" : "PEFT";
+      const verBadge = item.verified === false
+        ? `<span class="lora-kind-badge is-unverified">待实测</span>`
+        : `<span class="lora-kind-badge is-verified">已实测</span>`;
+      const recScale = numOrFallback(item.recommended_scale, 1.0);
+      const minScale = numOrFallback(item.min_scale, 0);
+      const maxScale = numOrFallback(item.max_scale, 1.5);
+      const triggers = Array.isArray(item.trigger_words) ? item.trigger_words.filter(Boolean) : [];
+      const tasksText = Array.isArray(item.tasks) && item.tasks.length ? `<span>适用任务：<code>${esc(item.tasks.join(" / "))}</code></span>` : "";
+      const stepsText = Number(item.recommended_steps) > 0 ? `<span>推荐步数：<strong>${Number(item.recommended_steps)} 步</strong></span>` : "";
+      const sizeText = Number(item.size_mb) > 0 ? `<span>大小：${Number(item.size_mb).toFixed(1)} MB</span>` : "";
+      const noteText = item.verified === false && item.verify_note ? `（${item.verify_note}）` : "";
+      return `<div class="api-lora-item">
+        <div class="api-lora-head">
+          <div class="api-lora-title">
+            <strong>${esc(item.name)}</strong>
+            <code>${esc(item.id)}</code>
+            <span class="lora-kind-badge">${kindLabel}</span>${verBadge}
+          </div>
+          <button type="button" class="btn btn-sm" data-act="copy" data-kind="lora-json" data-target="${esc(model.id)}" data-lora-id="${esc(item.id)}">📋 复制 lora JSON</button>
+        </div>
+        <div class="api-lora-effect"><strong>作用/效果：</strong>${esc(item.effect || item.name)}</div>
+        ${(item.description || noteText) ? `<div class="api-lora-desc">${esc(item.description || "")}${esc(noteText)}</div>` : ""}
+        <div class="api-lora-meta">
+          <span>推荐权重：<strong>${recScale}</strong>（范围 ${minScale} ~ ${maxScale}）</span>${stepsText}${tasksText}${sizeText}
+        </div>
+        ${triggers.length ? `<div class="api-lora-triggers"><span>触发词：</span>${triggers.map(w => `<code>${esc(w)}</code>`).join("")}</div>` : ""}
+      </div>`;
+    }).join("")}</div>`
+      : `<div class="api-lora-empty">当前暂无已启用社区 LoRA；可通过 <code>GET ${esc(gwURL)}/loras</code> 实时查询最新可用适配器清单。</div>`;
+    return `<details class="api-example-box api-lora-box" data-lora-panel="${esc(model.id)}" ${ui.openLoras[model.id] ? "open" : ""}>
+      <summary>
+        <span>🎨 适用 LoRA 清单与 API 用法</span>
+        <span style="font-size:11px;color:var(--text-muted)">${list.length > 0 ? `${list.length} 个可用` : "暂无已启用"}</span>
+      </summary>
+      <div class="api-example-inner">${endpointsHtml}${listHtml}</div>
+    </details>`;
   }
 
   function renderModelCard(model) {
@@ -366,13 +564,14 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
               <div class="api-example-bar">
                 <div class="api-seg">
                   <button type="button" class="api-seg-btn ${lang === "curl" ? "active" : ""}" data-act="lang" data-target="${esc(model.id)}" data-lang="curl">cURL</button>
-                  <button type="button" class="api-seg-btn ${lang === "python" ? "active" : ""}" data-act="lang" data-target="${esc(model.id)}" data-lang="python">Python (OpenAI SDK)</button>
+                  <button type="button" class="api-seg-btn ${lang === "python" ? "active" : ""}" data-act="lang" data-target="${esc(model.id)}" data-lang="python">${(model.id === "music" || model.id === "video") ? "Python (requests)" : "Python (OpenAI SDK)"}</button>
                 </div>
                 <button type="button" class="btn btn-sm btn-primary" data-act="copy" data-kind="snippet" data-target="${esc(model.id)}">📋 一键复制代码</button>
               </div>
               <pre class="api-code"><code>${esc(snippet)}</code></pre>
             </div>
           </details>
+          ${renderLoraSection(model, gwURL)}
         </div>
       </div>
     </article>`;
@@ -437,7 +636,7 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
     return (ui.data && ui.data.models || []).find(m => m.id === id) || null;
   }
 
-  function handleCopy(kind, target) {
+  function handleCopy(kind, target, btn) {
     if (!ui.data) return;
     if (target === "webui") {
       const p = ui.data.proxy;
@@ -450,10 +649,16 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
     if (!m) return;
     const info = resolveLiveModel(m);
     if (kind === "gw-url") return copyText(`${buildOrigin(m.gateway_port || 29104)}${m.gateway_base_path}`, `${m.name} 鉴权地址`);
+    if (kind === "loras-url") return copyText(`${buildOrigin(m.gateway_port || 29104)}${m.gateway_base_path}/loras`, `${m.name} LoRA 清单地址`);
     if (kind === "direct-url") return copyText(`${buildOrigin(m.port)}${m.base_path || "/v1"}`, `${m.name} 直连地址`);
     if (kind === "model-id") return copyText(info.activeModelId, `${m.name} Model ID`);
     if (kind === "key") return copyText(m.api_key, `${m.name} API Key`);
     if (kind === "snippet") return copyText(buildModelSnippet(m, ui.langByCard[m.id] || "curl", info, true), `${m.name} 调用示例`);
+    if (kind === "lora-json") {
+      const loraId = btn?.dataset?.loraId || "";
+      const item = resolveModelLoras(m).find(x => x.id === loraId);
+      if (item) return copyText(buildLoraParamJSON(item), `${item.name} lora 参数 JSON`);
+    }
   }
 
   async function mutateKey(target, payload) {
@@ -543,7 +748,7 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
       <div class="card api-toolbar">
         <div>
           <h3>API 接口与密钥管理</h3>
-          <div class="api-subtext">五大模型均通过 <code>:29104/v1/*</code> 提供标准 OpenAI 鉴权网关；支持在线修改与随机重置 Key，零停机毫秒级热生效。</div>
+          <div class="api-subtext">六大模型均通过 <code>:29104/v1/*</code> 提供标准鉴权网关；支持在线修改与随机重置 Key，零停机毫秒级热生效。</div>
         </div>
         <div class="row">
           <div class="api-seg" role="group" aria-label="访问地址模式">
@@ -560,6 +765,9 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
 
     pane.querySelectorAll("details[data-example]").forEach(el => {
       el.addEventListener("toggle", () => { ui.openExamples[el.dataset.example] = el.open; });
+    });
+    pane.querySelectorAll("details[data-lora-panel]").forEach(el => {
+      el.addEventListener("toggle", () => { ui.openLoras[el.dataset.loraPanel] = el.open; });
     });
     const editor = $("#api-key-editor", pane);
     if (editor) {
@@ -583,7 +791,7 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
       if (act === "tab") { setActiveTab(btn.dataset.tab, true); }
       else if (act === "host") { ui.hostMode = btn.dataset.mode; render(); }
       else if (act === "refresh") { loadEndpoints(true); }
-      else if (act === "copy") { handleCopy(btn.dataset.kind, target); }
+      else if (act === "copy") { handleCopy(btn.dataset.kind, target, btn); }
       else if (act === "toggle-key") { ui.reveal[target] = !ui.reveal[target]; render(); }
       else if (act === "lang") { ui.langByCard[target] = btn.dataset.lang; render(); }
       else if (act === "edit-key") {
@@ -624,4 +832,5 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
   document.addEventListener("srvor:ready", () => loadEndpoints(false));
   document.addEventListener("srvor:tab", e => { if (e.detail === "api") loadEndpoints(false); });
   document.addEventListener("srvor:status", () => { if (ui.data && !ui.editingTarget) render(); });
+  document.addEventListener("srvor:loras", () => { if (ui.data && !ui.editingTarget) render(); });
 })();

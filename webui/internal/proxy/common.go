@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -80,5 +81,21 @@ func parseBoolForm(raw string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// newUpstreamHTTPClient creates an HTTP client whose request Timeout is 0 (unlimited) when timeout <= 0,
+// while bounding TCP dial to 10s so offline local backends fail fast.
+func newUpstreamHTTPClient(timeout time.Duration) *http.Client {
+	if timeout < 0 {
+		timeout = 0
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:     (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:    32,
+			IdleConnTimeout: 90 * time.Second,
+		},
 	}
 }

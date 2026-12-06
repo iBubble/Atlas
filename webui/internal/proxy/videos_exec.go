@@ -5,13 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
-	"net/http"
 	"strconv"
 	"time"
 
 	"srvor-webui/internal/gallery"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/tasks"
 )
 
@@ -24,7 +23,11 @@ func (p *VideoProxy) execute(ctx context.Context, in videoJobInput, params map[s
 	}
 	if in.AutoExpand && p.expander != nil {
 		p.tasks.SetCustomStage(taskID, "expanding", "提示词 AI 扩写优化中（Qwen3.8-27B）", "正在通过 Qwen3.8-27B 扩写为高质量英文音视频描述…", 3)
-		expanded, expMS, err := p.expander.Expand(ctx, origPrompt, "video", len(in.Refs))
+		expandInput := origPrompt
+		if in.LipSync {
+			expandInput += "\n（镜头与构图要求：主体人物保持正面或微侧中近景面朝镜头清晰开口说话或演唱，嘴唇动作清晰可见且下半脸无话筒或手部遮挡）"
+		}
+		expanded, expMS, err := p.expander.Expand(ctx, expandInput, "video", len(in.Refs))
 		if err == nil && expanded != "" {
 			in.Prompt = expanded
 			extraMeta["expanded_prompt"] = expanded
@@ -38,36 +41,72 @@ func (p *VideoProxy) execute(ctx context.Context, in videoJobInput, params map[s
 		p.tasks.ClearCustomStage(taskID)
 	}
 
-	req, err := p.buildSyncRequest(ctx, in)
+	formBody, contentType, err := p.buildFormPayload(in)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := p.client.Do(req)
+	upRes, err := submitAndAwaitVideo(ctx, p.client, p.baseURL, contentType, formBody)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接 MiniMax-H3 视频服务（可能正在部署或离线）: %w", err)
+		return nil, err
 	}
-	defer resp.Body.Close()
+	return p.finalizeVideoResult(ctx, taskID, started, in.TaskType, origPrompt, in.LipSync, in.SubtitleEnabled, in.SubtitleLangs, params, extraMeta, upRes)
+}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s", readUpstreamError(resp.Body, resp.StatusCode))
+// finalizeVideoResult 统一执行视频 AI 对口型、硬字幕烧录、画廊落盘归档与响应元数据组装。
+func (p *VideoProxy) finalizeVideoResult(
+	ctx context.Context,
+	taskID string,
+	started time.Time,
+	taskType, origPrompt string,
+	lipSync, subtitleEnabled bool,
+	subtitleLangs []string,
+	params, extraMeta map[string]any,
+	upRes upstreamVideoResult,
+) (map[string]any, error) {
+	videoBytes := upRes.VideoBytes
+	if extraMeta == nil {
+		extraMeta = map[string]any{"original_prompt": origPrompt}
 	}
 
-	videoBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
-	if err != nil {
-		return nil, fmt.Errorf("读取视频响应流失败: %w", err)
-	}
-	if len(videoBytes) == 0 {
-		return nil, fmt.Errorf("上游返回空视频数据")
+	if lipSync {
+		if p.subtitles == nil {
+			extraMeta["lipsync_status"] = "failed"
+			extraMeta["lipsync_note"] = "未配置 CPU 对口型边车服务，已自动保留原始音视频"
+		} else {
+			var vocalsBytes []byte
+			if p.voiceClone != nil {
+				p.tasks.SetCustomStage(taskID, "lipsync_sep", "正在分离视频人声干声以便 AI 对口型（CPU）", "正在使用 Demucs 剥离背景音并提取清晰人声…", 92)
+				if vb, vErr := p.voiceClone.SeparateVocals(ctx, videoBytes, "video.mp4"); vErr == nil && len(vb) > 0 {
+					vocalsBytes = vb
+				}
+			}
+			p.tasks.SetCustomStage(taskID, "lipsyncing", "正在执行 AI 人物口型同步（CPU）", "正在逐帧追踪主角人脸并用 Wav2Lip + GFPGAN 对齐唇形动作…", 94)
+			lipRes, lipErr := p.subtitles.LipSyncVideo(ctx, videoBytes, vocalsBytes, "vocals.wav")
+			if lipErr != nil {
+				extraMeta["lipsync_status"] = "failed"
+				extraMeta["lipsync_note"] = "AI 对口型处理失败，已自动保留原始音视频: " + lipErr.Error()
+			} else if lipRes.Status == "no_face_or_speech" {
+				extraMeta["lipsync_status"] = "no_face_or_speech"
+				extraMeta["lipsync_note"] = firstNonEmpty(lipRes.Message, "未检测到清晰可对齐的人脸或有效人声，已保留原始音视频")
+			} else if lipRes.Status == "synced" && len(lipRes.VideoBytes) > 0 {
+				videoBytes = lipRes.VideoBytes
+				extraMeta["lipsync_status"] = "synced"
+				extraMeta["lipsync_frames"] = lipRes.SyncedFrames
+				extraMeta["lipsync_elapsed_ms"] = lipRes.ElapsedMS
+			}
+		}
+		p.tasks.UpdateParams(taskID, extraMeta)
+		p.tasks.ClearCustomStage(taskID)
 	}
 
-	if in.SubtitleEnabled {
+	if subtitleEnabled {
 		if p.subtitles == nil {
 			extraMeta["subtitle_status"] = "failed"
 			extraMeta["subtitle_note"] = "未配置 CPU 字幕服务，已自动保留原始音视频"
 		} else {
 			p.tasks.SetCustomStage(taskID, "subtitling", "正在生成并烧录同步硬字幕（CPU）", "正在执行语音识别、校对与 FFmpeg 硬字幕压制…", 96)
-			subRes, subErr := p.subtitles.Burn(ctx, videoBytes, in.SubtitleLangs, origPrompt)
+			subRes, subErr := p.subtitles.Burn(ctx, videoBytes, subtitleLangs, origPrompt)
 			if subErr != nil {
 				extraMeta["subtitle_status"] = "failed"
 				extraMeta["subtitle_note"] = "硬字幕生成失败，已自动保留原始音视频: " + subErr.Error()
@@ -97,15 +136,18 @@ func (p *VideoProxy) execute(ctx context.Context, in videoJobInput, params map[s
 	for k, v := range extraMeta {
 		metaParams[k] = v
 	}
-	if inf := resp.Header.Get("X-Inference-Time-S"); inf != "" {
-		metaParams["inference_time_s"] = inf
+	if upRes.InferenceTimeS != "" {
+		metaParams["inference_time_s"] = upRes.InferenceTimeS
 	}
-	if mem := resp.Header.Get("X-Peak-Memory-MB"); mem != "" {
-		metaParams["peak_memory_mb"] = mem
+	if upRes.PeakMemoryMB != "" {
+		metaParams["peak_memory_mb"] = upRes.PeakMemoryMB
 	}
 	metaParams["elapsed_s"] = fmt.Sprintf("%.2f", elapsedSec)
 
-	filename := makeFilename("h3vid_"+in.TaskType, "mp4")
+	if taskType == "" {
+		taskType = "t2va"
+	}
+	filename := makeFilename("h3vid_"+taskType, "mp4")
 	saved, err := p.store.Save("videos", filename, videoBytes, gallery.ItemMetadata{
 		Prompt: origPrompt,
 		Model:  "MiniMax-H3",
@@ -114,21 +156,29 @@ func (p *VideoProxy) execute(ctx context.Context, in videoJobInput, params map[s
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"item":             saved,
 		"elapsed_s":        elapsedSec,
-		"inference_time_s": resp.Header.Get("X-Inference-Time-S"),
-		"peak_memory_mb":   resp.Header.Get("X-Peak-Memory-MB"),
-		"request_id":       resp.Header.Get("X-Request-Id"),
-	}, nil
+		"inference_time_s": upRes.InferenceTimeS,
+		"peak_memory_mb":   upRes.PeakMemoryMB,
+		"request_id":       upRes.RequestID,
+	}
+	if lf, ok := extraMeta["lipsync_frames"]; ok {
+		out["lipsync_frames"] = lf
+	}
+	return out, nil
 }
 
-func (p *VideoProxy) buildSyncRequest(ctx context.Context, in videoJobInput) (*http.Request, error) {
+func (p *VideoProxy) buildFormPayload(in videoJobInput) ([]byte, string, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 
 	_ = mw.WriteField("prompt", in.Prompt)
-	_ = mw.WriteField("fps", strconv.Itoa(in.FPS))
+	fps := in.FPS
+	if fps != minimaxH3FixedFPS {
+		fps = minimaxH3FixedFPS
+	}
+	_ = mw.WriteField("fps", strconv.Itoa(fps))
 	_ = mw.WriteField("num_inference_steps", strconv.Itoa(in.Steps))
 	_ = mw.WriteField("flow_shift", strconv.FormatFloat(in.FlowShift, 'f', -1, 64))
 
@@ -154,6 +204,9 @@ func (p *VideoProxy) buildSyncRequest(ctx context.Context, in videoJobInput) (*h
 	if in.TurboMode == "" || in.TurboMode == "none" {
 		extra["sampler_mode"] = in.SamplerMode
 	}
+	if in.AntiLiquify {
+		extra["anti_liquify"] = true
+	}
 	if in.TaskType == "fl2va" && len(in.Refs) == 2 {
 		extra["frame_indices"] = []int{0, -1}
 	}
@@ -170,34 +223,38 @@ func (p *VideoProxy) buildSyncRequest(ctx context.Context, in videoJobInput) (*h
 	}
 
 	if err := writeVideoRefFiles(mw, in.TaskType, in.Refs); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := mw.Close(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/videos/sync", &buf)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	return req, nil
+	return buf.Bytes(), mw.FormDataContentType(), nil
 }
 
-func (p *VideoProxy) resolveLora(in videoJobInput) map[string]string {
+func (p *VideoProxy) resolveLora(in videoJobInput) map[string]any {
+	if in.Lora != nil && in.Lora.Spec.Kind != "turbo" {
+		return buildLoraUpstreamPayload(in.Lora)
+	}
 	switch in.TurboMode {
 	case "fl2v_4step":
 		path := in.LoraPath
+		if path == "" && in.Lora != nil {
+			path = loras.EffectiveLocalPath(in.Lora.Spec)
+		}
 		if path == "" {
 			path = p.turboFL2VPath
 		}
-		return map[string]string{"name": "turbo4", "local_path": path}
+		return map[string]any{"name": "turbo4", "local_path": path}
 	case "ref2v_8step":
 		path := in.LoraPath
+		if path == "" && in.Lora != nil {
+			path = loras.EffectiveLocalPath(in.Lora.Spec)
+		}
 		if path == "" {
 			path = p.turboRef2VPath
 		}
-		return map[string]string{"name": "turbo8", "local_path": path}
+		return map[string]any{"name": "turbo8", "local_path": path}
 	default:
 		return nil
 	}

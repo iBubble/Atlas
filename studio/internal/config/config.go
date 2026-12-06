@@ -69,7 +69,7 @@ func Load(envFile string) (*Config, error) {
 		TurboFL2VPath:   envOrDefault("SRVOR_TURBO_FL2V_PATH", "/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"),
 		LLMTimeout:      time.Duration(envInt("STUDIO_LLM_TIMEOUT_S", 600)) * time.Second,
 		ImageTimeout:    time.Duration(envInt("STUDIO_IMAGE_TIMEOUT_S", 600)) * time.Second,
-		VideoTimeout:    time.Duration(envInt("STUDIO_VIDEO_TIMEOUT_S", 1800)) * time.Second,
+		VideoTimeout:    time.Duration(envNonNegInt("STUDIO_VIDEO_TIMEOUT_S", 0)) * time.Second,
 		ExportTimeout:   time.Duration(envInt("STUDIO_EXPORT_TIMEOUT_S", 900)) * time.Second,
 		MaxUploadBytes:  int64(envInt("STUDIO_MAX_UPLOAD_MB", 256)) << 20,
 	}, nil
@@ -115,6 +115,19 @@ func envInt(key string, def int) int {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+// envNonNegInt 解析非负整数环境变量，允许为 0（用于关闭强制超时限制）。
+func envNonNegInt(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
 		return def
 	}
 	return n

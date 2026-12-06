@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -17,11 +18,15 @@ import (
 	"srvor-webui/internal/gallery"
 	"srvor-webui/internal/gateway"
 	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/npu5"
 	"srvor-webui/internal/proxy"
+	"srvor-webui/internal/share"
 	"srvor-webui/internal/status"
 	"srvor-webui/internal/subtitle"
 	"srvor-webui/internal/tasks"
+	"srvor-webui/internal/telemetry"
+	"srvor-webui/internal/voiceclone"
 	"srvor-webui/internal/web"
 )
 
@@ -31,6 +36,7 @@ type gatewaySet struct {
 	i2i   *gateway.ModelGateway
 	image *gateway.ModelGateway
 	video *gateway.ModelGateway
+	music *gateway.ModelGateway
 }
 
 func main() {
@@ -54,8 +60,9 @@ func main() {
 
 	authenticator := auth.New(cfg.AccessKey, cfg.SessionSecret, cfg.CookieSecure)
 	authenticator.SetKeyProvider(func() string { return keyStore.Get(keys.TargetWebUI) })
-	taskMgr := tasks.NewManager(map[string]int{"video": 1})
+	taskMgr := tasks.NewManager(map[string]int{"video": 1, "music": 1, "voiceclone": 1})
 	taskMgr.BindConcurrencyGroup("npu5", 1, "z_image", "qwen_edit", "image")
+	taskMgr.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv")
 	taskMgr.SetLogsDir(cfg.LogsDir)
 	taskMgr.SetFileDeleter(store.Delete)
 
@@ -67,6 +74,7 @@ func main() {
 		{ID: "qwen_edit", Name: "Qwen-Image-Edit-2511", Description: "常驻图生图编辑", Port: 29105, BaseURL: cfg.QwenEditBaseURL},
 		{ID: "image", Name: "MiniMax-H3-Image", Description: "4K 文生图与多图编辑（按需）", Port: 29106, BaseURL: cfg.ImageBaseURL, OnDemand: true},
 		{ID: "video", Name: "MiniMax-H3", Description: "文生/图生音视频", Port: 29102, BaseURL: cfg.VideoBaseURL},
+		{ID: "music", Name: "YuE2-3B", Description: "常驻全曲音乐创作与翻唱（NPU 7）", Port: 29109, BaseURL: cfg.MusicBaseURL},
 	}, cfg.StatusTimeout, status.DefaultsInfo{
 		TurboFL2VPath:  cfg.TurboFL2VPath,
 		TurboRef2VPath: cfg.TurboRef2VPath,
@@ -78,7 +86,12 @@ func main() {
 		log.Fatalf("[FATAL] gateway init error: %v", err)
 	}
 
+	subtitleClient := subtitle.NewClient(cfg.SubtitleBaseURL, cfg.SubtitleTimeout)
+	store.SetVideoThumbFunc(func(ctx context.Context, filename string) ([]byte, error) {
+		return subtitleClient.ExtractVideoThumb(ctx, filename, 480)
+	})
 	chatProxy := proxy.NewChatProxy(cfg.LLMBaseURL, cfg.MaxUploadBytes)
+	chatProxy.SetSubtitleClient(subtitleClient)
 	promptExpander := proxy.NewPromptExpander(cfg.LLMBaseURL)
 	gateways.image.SetPromptExpander(promptExpander)
 	t2iProxy := proxy.NewT2IProxy(cfg.ZImageBaseURL, cfg.MaxUploadBytes, cfg.ImageTaskTimeout, taskMgr, store)
@@ -88,10 +101,47 @@ func main() {
 	imageProxy.SetPromptExpander(promptExpander)
 	videoProxy := proxy.NewVideoProxy(cfg.VideoBaseURL, cfg.TurboFL2VPath, cfg.TurboRef2VPath, cfg.MaxUploadBytes, cfg.VideoTaskTimeout, taskMgr, store)
 	videoProxy.SetPromptExpander(promptExpander)
-	videoProxy.SetSubtitleClient(subtitle.NewClient(cfg.SubtitleBaseURL, cfg.SubtitleTimeout))
+	videoProxy.SetSubtitleClient(subtitleClient)
+	recastProxy := proxy.NewRecastProxy(cfg.VideoBaseURL, cfg.QwenEditBaseURL, cfg.TurboRef2VPath, cfg.MaxUploadBytes, cfg.VideoTaskTimeout, taskMgr, store)
+	recastProxy.SetPromptExpander(promptExpander)
+	recastProxy.SetSubtitleClient(subtitleClient)
+	musicProxy := proxy.NewMusicProxy(cfg.MusicBaseURL, cfg.MaxUploadBytes, cfg.MusicTaskTimeout, taskMgr, store)
+	vcTimeout := cfg.MusicTaskTimeout
+	vcClient := voiceclone.NewClient(cfg.VoiceCloneBaseURL, vcTimeout)
+	videoProxy.SetVoiceCloneClient(vcClient)
+	musicProxy.SetPromptExpander(promptExpander)
+	musicProxy.SetVoiceCloneClient(vcClient)
+	voiceCloneProxy := proxy.NewVoiceCloneProxy(vcClient, cfg.MaxUploadBytes, vcTimeout, taskMgr, store)
+	mtvTimeout := cfg.VideoTaskTimeout * 4
+	mtvProxy := proxy.NewMTVProxy(cfg.VideoBaseURL, cfg.ZImageBaseURL, cfg.TurboFL2VPath, cfg.TurboRef2VPath, cfg.MaxUploadBytes, mtvTimeout, taskMgr, store)
+	mtvProxy.SetPromptExpander(promptExpander)
+	mtvProxy.SetSubtitleClient(subtitleClient)
+	mtvProxy.SetVoiceCloneClient(vcClient)
+	musicProxy.SetMTVProxy(mtvProxy)
 	endpointsHandler := endpoints.NewHandler(cfg, checker, keyStore)
+	loraReg := loras.NewRegistry(cfg.LorasDir, cfg.TurboFL2VPath, cfg.TurboRef2VPath)
+	attachLoraRegistry(loraReg, gateways, t2iProxy, i2iProxy, imageProxy, videoProxy, endpointsHandler)
+	telemetryCollector := telemetry.NewCollector(
+		npu5Ctrl,
+		taskMgr,
+		chatProxy,
+		map[string]telemetry.InflightCounter{
+			"llm": gateways.llm, "t2i": gateways.t2i, "i2i": gateways.i2i,
+			"image": gateways.image, "video": gateways.video, "music": gateways.music,
+		},
+		[]telemetry.Endpoint{
+			{ID: "llm", Name: "Qwen3.8-27B", BaseURL: cfg.LLMBaseURL},
+			{ID: "z_image", Name: "Z-Image-Turbo", BaseURL: cfg.ZImageBaseURL},
+			{ID: "qwen_edit", Name: "Qwen-Image-Edit-2511", BaseURL: cfg.QwenEditBaseURL},
+			{ID: "image", Name: "MiniMax-H3-Image", BaseURL: cfg.ImageBaseURL},
+			{ID: "video", Name: "MiniMax-H3", BaseURL: cfg.VideoBaseURL},
+		},
+	)
 
-	mux := buildMux(authenticator, checker, endpointsHandler, npu5Ctrl, gateways, chatProxy, promptExpander, t2iProxy, i2iProxy, imageProxy, videoProxy, taskMgr, store)
+	mux := buildMux(authenticator, checker, endpointsHandler, npu5Ctrl, gateways, chatProxy, promptExpander, t2iProxy, i2iProxy, imageProxy, videoProxy, recastProxy, musicProxy, voiceCloneProxy, mtvProxy, taskMgr, store, loraReg, telemetryCollector)
+	if n := videoProxy.ResumeFromFile(filepath.Join(cfg.DataDir, "resume_video_jobs.json")); n > 0 {
+		log.Printf("[INFO] resumed %d upstream video job(s)", n)
+	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
@@ -144,14 +194,45 @@ func buildGateways(cfg *config.Config, keyStore *keys.Store) (gatewaySet, error)
 	if err != nil {
 		return gatewaySet{}, err
 	}
+	videoMaxBodyBytes := cfg.MaxUploadBytes
+	if videoMaxBodyBytes < 512<<20 {
+		videoMaxBodyBytes = 512 << 20
+	}
 	videoGW, err := gateway.NewModelGateway(gateway.ModelRouteConfig{
 		Target: keys.TargetVideo, DisplayName: "MiniMax-H3", Prefix: "/v1/video",
-		UpstreamBase: cfg.VideoBaseURL, RespTimeout: cfg.VideoTaskTimeout, MaxBodyBytes: cfg.MaxUploadBytes,
+		UpstreamBase: cfg.VideoBaseURL, RespTimeout: cfg.VideoTaskTimeout, MaxBodyBytes: videoMaxBodyBytes,
 	}, keyStore)
 	if err != nil {
 		return gatewaySet{}, err
 	}
-	return gatewaySet{llm: llmGW, t2i: t2iGW, i2i: i2iGW, image: imageGW, video: videoGW}, nil
+	musicGW, err := gateway.NewModelGateway(gateway.ModelRouteConfig{
+		Target: keys.TargetMusic, DisplayName: "YuE2-3B", Prefix: "/v1/music",
+		UpstreamBase: cfg.MusicBaseURL, RespTimeout: cfg.MusicTaskTimeout, MaxBodyBytes: cfg.MaxUploadBytes,
+	}, keyStore)
+	if err != nil {
+		return gatewaySet{}, err
+	}
+	return gatewaySet{llm: llmGW, t2i: t2iGW, i2i: i2iGW, image: imageGW, video: videoGW, music: musicGW}, nil
+}
+
+func attachLoraRegistry(
+	loraReg *loras.Registry,
+	gateways gatewaySet,
+	t2iProxy *proxy.T2IProxy,
+	i2iProxy *proxy.I2IProxy,
+	imageProxy *proxy.ImageProxy,
+	videoProxy *proxy.VideoProxy,
+	endpointsHandler *endpoints.Handler,
+) {
+	gateways.t2i.SetLoraRegistry(loraReg)
+	gateways.i2i.SetLoraRegistry(loraReg)
+	gateways.image.SetLoraRegistry(loraReg)
+	gateways.video.SetLoraRegistry(loraReg)
+	t2iProxy.SetLoraRegistry(loraReg)
+	i2iProxy.SetLoraRegistry(loraReg)
+	imageProxy.SetLoraRegistry(loraReg)
+	videoProxy.SetLoraRegistry(loraReg)
+	endpointsHandler.SetLoraRegistry(loraReg)
 }
 
 func buildMux(
@@ -166,9 +247,21 @@ func buildMux(
 	i2iProxy *proxy.I2IProxy,
 	imageProxy *proxy.ImageProxy,
 	videoProxy *proxy.VideoProxy,
+	recastProxy *proxy.RecastProxy,
+	musicProxy *proxy.MusicProxy,
+	voiceCloneProxy *proxy.VoiceCloneProxy,
+	mtvProxy *proxy.MTVProxy,
 	taskMgr *tasks.Manager,
 	store *gallery.Store,
+	loraReg *loras.Registry,
+	telemetryCollector *telemetry.Collector,
 ) *http.ServeMux {
+	if loraReg == nil {
+		loraReg = loras.NewRegistry("", "", "")
+	}
+	if telemetryCollector == nil {
+		telemetryCollector = telemetry.NewCollector(npu5Ctrl, taskMgr, chatProxy, nil, nil)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -179,16 +272,31 @@ func buildMux(
 	mux.HandleFunc("/api/auth/session", authenticator.HandleSession)
 
 	mux.Handle("/api/status", authenticator.RequireAuth(http.HandlerFunc(checker.HandleStatus)))
+	mux.Handle("/api/telemetry", authenticator.RequireAuth(http.HandlerFunc(telemetryCollector.HandleTelemetry)))
 	mux.Handle("/api/npu5/status", authenticator.RequireAuth(http.HandlerFunc(npu5Ctrl.HandleStatus)))
 	mux.Handle("/api/npu5/switch", authenticator.RequireAuth(http.HandlerFunc(npu5Ctrl.HandleSwitch)))
 	mux.Handle("/api/endpoints", authenticator.RequireAuth(http.HandlerFunc(endpointsHandler.HandleEndpoints)))
 	mux.Handle("/api/endpoints/keys", authenticator.RequireAuth(http.HandlerFunc(endpointsHandler.HandleUpdateKey)))
+	mux.Handle("/api/loras", authenticator.RequireAuth(http.HandlerFunc(loraReg.HandleList)))
 	mux.Handle("/api/chat/completions", authenticator.RequireAuth(http.HandlerFunc(chatProxy.HandleChat)))
+	mux.Handle("/api/chat/parse-media", authenticator.RequireAuth(http.HandlerFunc(chatProxy.HandleParseMedia)))
 	mux.Handle("/api/prompt/expand", authenticator.RequireAuth(http.HandlerFunc(promptExpander.HandleExpand)))
 	mux.Handle("/api/t2i/tasks", authenticator.RequireAuth(http.HandlerFunc(t2iProxy.HandleSubmit)))
 	mux.Handle("/api/i2i/tasks", authenticator.RequireAuth(http.HandlerFunc(i2iProxy.HandleSubmit)))
 	mux.Handle("/api/images/tasks", authenticator.RequireAuth(http.HandlerFunc(imageProxy.HandleSubmit)))
 	mux.Handle("/api/videos/tasks", authenticator.RequireAuth(http.HandlerFunc(videoProxy.HandleSubmit)))
+	mux.Handle("/api/recast/tasks", authenticator.RequireAuth(http.HandlerFunc(recastProxy.HandleSubmit)))
+	mux.Handle("/api/music/compose-prompt", authenticator.RequireAuth(http.HandlerFunc(promptExpander.HandleMusicCompose)))
+	mux.Handle("/api/music/compose-from-image", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandleComposeFromImage)))
+	mux.Handle("/api/music/plan", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandlePlan)))
+	mux.Handle("/api/music/transcribe", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandleTranscribe)))
+	mux.Handle("/api/music/voices", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandleVoices)))
+	mux.Handle("/api/music/voices/", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandleVoices)))
+	mux.Handle("/api/voiceclone/tasks", authenticator.RequireAuth(http.HandlerFunc(voiceCloneProxy.HandleSubmit)))
+	mux.Handle("/api/music/tasks", authenticator.RequireAuth(http.HandlerFunc(musicProxy.HandleSubmit)))
+	mux.Handle("/api/music/mtv/storyboard", authenticator.RequireAuth(http.HandlerFunc(mtvProxy.HandleStoryboard)))
+	mux.Handle("/api/music/mtv/extract-lyrics", authenticator.RequireAuth(http.HandlerFunc(mtvProxy.HandleExtractLyrics)))
+	mux.Handle("/api/music/mtv/tasks", authenticator.RequireAuth(http.HandlerFunc(mtvProxy.HandleSubmit)))
 	if taskMgr != nil && store != nil {
 		taskMgr.SetFileDeleter(store.Delete)
 	}
@@ -199,12 +307,15 @@ func buildMux(
 	mux.Handle("/api/gallery/batch-download", authenticator.RequireAuth(http.HandlerFunc(store.HandleBatchDownload)))
 	mux.Handle("/api/gallery/", authenticator.RequireAuth(http.HandlerFunc(store.HandleAPI)))
 	mux.Handle("/outputs/", authenticator.RequireAuth(http.HandlerFunc(store.HandleFile)))
+	mux.Handle("/art-fonts/", http.StripPrefix("/art-fonts/", http.FileServer(http.Dir("/app/art-fonts"))))
+	mux.Handle("/watch/", share.NewHandler(store.BaseDir()))
 
 	mux.Handle("/v1/llm/", gateways.llm)
 	mux.Handle("/v1/t2i/", gateways.t2i)
 	mux.Handle("/v1/i2i/", gateways.i2i)
 	mux.Handle("/v1/image/", gateways.image)
 	mux.Handle("/v1/video/", gateways.video)
+	mux.Handle("/v1/music/", gateways.music)
 
 	mux.Handle("/", web.NewHandler())
 	return mux

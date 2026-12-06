@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/status"
 )
 
@@ -16,6 +17,7 @@ func (h *Handler) buildResponse(live status.Response) Response {
 	qEditPort := portFromBaseURL(h.cfg.QwenEditBaseURL, 29105)
 	imagePort := portFromBaseURL(h.cfg.ImageBaseURL, 29106)
 	videoPort := portFromBaseURL(h.cfg.VideoBaseURL, 29102)
+	musicPort := portFromBaseURL(h.cfg.MusicBaseURL, 29109)
 	proxyPort := portFromListenAddr(h.cfg.ListenAddr, 29104)
 	snap := h.keyStore.Snapshot()
 	gwHeaders := []string{"Authorization: Bearer <API_KEY>", "X-API-Key: <API_KEY>"}
@@ -46,6 +48,7 @@ func (h *Handler) buildResponse(live status.Response) Response {
 			APIKey: snap.T2I, AuthMode: "bearer_or_header", AuthHeaders: gwHeaders, AuthNote: gatewayAuthNote,
 			Routes: []RouteSpec{
 				{Method: "GET", Path: "/v1/t2i/models", Summary: "查询常驻极速文生图模型（需 T2I Key）"},
+				{Method: "GET", Path: "/v1/t2i/loras", Summary: "查询当前已加载且可用的 LoRA 列表与作用说明"},
 				{Method: "POST", Path: "/v1/t2i/images/generations", Summary: "原生中文/英文极速文生图（缺省自动注入 9 步 + guidance_scale=0.0）"},
 			},
 			Port: zImgPort, BasePath: "/v1", DirectAuthMode: "none", DirectAPIKeyHint: "EMPTY", DirectNote: directPortNote,
@@ -65,6 +68,7 @@ func (h *Handler) buildResponse(live status.Response) Response {
 			APIKey: snap.I2I, AuthMode: "bearer_or_header", AuthHeaders: gwHeaders, AuthNote: gatewayAuthNote,
 			Routes: []RouteSpec{
 				{Method: "GET", Path: "/v1/i2i/models", Summary: "查询图生图模型（需 I2I Key）"},
+				{Method: "GET", Path: "/v1/i2i/loras", Summary: "查询当前已加载且可用的 LoRA 列表与作用说明"},
 				{Method: "POST", Path: "/v1/i2i/images/edits", Summary: "1~4 张参考图语义编辑（multipart/form-data）"},
 			},
 			Port: qEditPort, BasePath: "/v1", DirectAuthMode: "none", DirectAPIKeyHint: "EMPTY", DirectNote: directPortNote,
@@ -84,6 +88,7 @@ func (h *Handler) buildResponse(live status.Response) Response {
 			APIKey: snap.Image, AuthMode: "bearer_or_header", AuthHeaders: gwHeaders, AuthNote: gatewayAuthNote,
 			Routes: []RouteSpec{
 				{Method: "GET", Path: "/v1/image/models", Summary: "查询按需 4K 图像模型（需 Image Key）"},
+				{Method: "GET", Path: "/v1/image/loras", Summary: "查询当前已加载且可用的 LoRA 列表与作用说明"},
 				{Method: "POST", Path: "/v1/image/images/generations", Summary: "4K 文生图（支持自动 Qwen3.8 英文扩写）"},
 				{Method: "POST", Path: "/v1/image/images/edits", Summary: "多图参考精绘（multipart/form-data，最多 16 张）"},
 			},
@@ -105,23 +110,70 @@ func (h *Handler) buildResponse(live status.Response) Response {
 			APIKey: snap.Video, AuthMode: "bearer_or_header", AuthHeaders: gwHeaders, AuthNote: gatewayAuthNote,
 			Routes: []RouteSpec{
 				{Method: "GET", Path: "/v1/video/models", Summary: "查询当前已加载音视频模型（需 Video Key）"},
+				{Method: "GET", Path: "/v1/video/loras", Summary: "查询当前已加载且可用的 LoRA 列表与作用说明"},
+				{Method: "POST", Path: "/v1/video/videos", Summary: "异步提交音视频任务（multipart/form-data，立即返回 video_id，公网大文件推荐）"},
+				{Method: "GET", Path: "/v1/video/videos/{video_id}", Summary: "查询异步视频任务进度与状态"},
+				{Method: "GET", Path: "/v1/video/videos/{video_id}/content", Summary: "下载已完成的带声 MP4 视频文件"},
 				{Method: "POST", Path: "/v1/video/videos/sync", Summary: "同步生成带声 MP4 视频流（multipart/form-data，长超时透传）"},
 			},
 			Port: videoPort, BasePath: "/v1", DirectAuthMode: "none", DirectAPIKeyHint: "EMPTY", DirectNote: directPortNote,
 			DirectRoutes: []RouteSpec{
 				{Method: "GET", Path: "/v1/models", Summary: "直连模型列表"},
+				{Method: "POST", Path: "/v1/videos", Summary: "直连异步提交音视频任务"},
+				{Method: "GET", Path: "/v1/videos/{video_id}", Summary: "直连查询异步视频任务状态"},
+				{Method: "GET", Path: "/v1/videos/{video_id}/content", Summary: "直连下载异步视频成片"},
 				{Method: "POST", Path: "/v1/videos/sync", Summary: "直连音视频同步接口"},
 			},
 			DefaultModel: "MiniMax-H3", DetectedModels: []string{}, State: "deploying",
 			Notes: []string{
 				"使用 multipart/form-data，支持 t2va（文生）/ fl2va（首尾帧）/ ref2va（主体参考）三类任务",
 				"支持通过 lora 字段启用 Turbo LoRA 加速（FL2V 4 步 / Ref2V 8 步）；超长任务亦可改用 /api/videos/tasks 异步队列",
+				"输出帧率固定为 24 fps（不可修改），单段输出时长范围为 4–15 秒",
+				"请勿调用 /v1/video/chat/completions（MiniMax-H3 不支持对话接口）；公网大文件/长任务建议优先使用异步 POST /v1/video/videos（网关单次请求体上限 512 MB）",
+				"默认启用极速优化（5–10 秒约 2–3 分钟）；如需防人物动作变形/液化，可在 extra_params 中传入 \"anti_liquify\": true（耗时将明显增加）",
+			},
+		},
+		{
+			ID: keys.TargetMusic, Name: "YuE2-3B + SheetSage2", Category: "常驻全曲音乐创作与翻唱转谱（NPU 7）",
+			Protocol: "YuE2 Music & OpenAI Audio API", GatewayPort: proxyPort, GatewayBasePath: "/v1/music",
+			APIKey: snap.Music, AuthMode: "bearer_or_header", AuthHeaders: gwHeaders, AuthNote: gatewayAuthNote,
+			Routes: []RouteSpec{
+				{Method: "GET", Path: "/v1/music/models", Summary: "查询音乐创作与转谱模型（YuE2-3B / SheetSage2，需 Music Key）"},
+				{Method: "POST", Path: "/v1/music/generations", Summary: "全曲音乐创作（支持 JSON 返回 Base64/ABC 乐谱或直接流式返回 flac/wav/mp3）"},
+				{Method: "POST", Path: "/v1/music/plan", Summary: "仅生成可编辑 ABC 乐谱（CoT 规划，支持 full / melody）"},
+				{Method: "POST", Path: "/v1/music/transcribe", Summary: "SheetSage2 上传音频转谱（multipart/form-data，返回 ABC 乐谱、曲速与调性）"},
+				{Method: "POST", Path: "/v1/music/audio/speech", Summary: "OpenAI Audio 兼容接口（input 歌词 + instructions 风格，返回音频流）"},
+			},
+			Port: musicPort, BasePath: "/v1", DirectAuthMode: "none", DirectAPIKeyHint: "EMPTY", DirectNote: directPortNote,
+			DirectRoutes: []RouteSpec{
+				{Method: "GET", Path: "/v1/models", Summary: "直连模型列表"},
+				{Method: "POST", Path: "/v1/generations", Summary: "直连全曲音乐创作"},
+				{Method: "POST", Path: "/v1/plan", Summary: "直连 ABC 乐谱规划"},
+				{Method: "POST", Path: "/v1/transcribe", Summary: "直连 SheetSage2 音频转谱"},
+				{Method: "POST", Path: "/v1/audio/speech", Summary: "直连 OpenAI Audio 兼容接口"},
+			},
+			DefaultModel: "YuE2-3B", DetectedModels: []string{}, State: "deploying",
+			Notes: []string{
+				"YuE2-3B、YuE2-Vae 与 SheetSage2 常驻 NPU 7，支持文生歌曲、白盒 ABC 乐谱两步作曲及参考音频转谱翻唱",
+				"输出 48 kHz 立体声高保真音频（支持 flac / wav / mp3）；WebUI /api/music/tasks 采用单并发串行锁防 NPU 7 并发 OOM",
 			},
 		},
 	}
 
+	var lorasByTarget map[string][]loras.LoraSpec
+	if h.loras != nil {
+		lorasByTarget, _ = h.loras.ListAll()
+	}
 	for i := range models {
 		applyLiveStatus(&models[i], live)
+		switch models[i].ID {
+		case keys.TargetT2I, keys.TargetI2I, keys.TargetImage, keys.TargetVideo:
+			avail := lorasByTarget[models[i].ID]
+			if avail == nil {
+				avail = []loras.LoraSpec{}
+			}
+			models[i].AvailableLoras = avail
+		}
 	}
 
 	proxy := ProxyEndpoint{
@@ -135,11 +187,19 @@ func (h *Handler) buildResponse(live status.Response) Response {
 			{Method: "POST", Path: "/api/t2i/tasks", Summary: "提交 Z-Image-Turbo 常驻文生图任务（默认 9 步秒出）"},
 			{Method: "POST", Path: "/api/i2i/tasks", Summary: "提交 Qwen-Image-Edit-2511 常驻图生图任务（1~4 图）"},
 			{Method: "POST", Path: "/api/images/tasks", Summary: "提交按需 4K MiniMax-H3-Image 文生/多图编辑任务"},
-			{Method: "POST", Path: "/api/videos/tasks", Summary: "异步提交音视频任务（1800s 队列防断连）"},
+			{Method: "POST", Path: "/api/videos/tasks", Summary: "异步提交音视频任务（原生异步轮询 + 无超时限制防断连）"},
+			{Method: "POST", Path: "/api/music/compose-prompt", Summary: "调用 Qwen3.8 根据主题一键生成 YuE2 风格提示词与分段歌词"},
+			{Method: "POST", Path: "/api/music/compose-from-image", Summary: "上传或从画廊选图（1~4 张），调用 Qwen3.8 多模态看图生成画面意境、曲风与分段歌词"},
+			{Method: "POST", Path: "/api/music/plan", Summary: "调用 YuE2-3B 规划生成可编辑 ABC 乐谱"},
+			{Method: "POST", Path: "/api/music/transcribe", Summary: "上传音频调用 SheetSage2 转谱（返回 ABC、曲速与调性）"},
+			{Method: "POST", Path: "/api/music/tasks", Summary: "异步提交 YuE2-3B 音乐创作任务并持久化至画廊"},
+			{Method: "POST", Path: "/api/music/mtv/storyboard", Summary: "调用 Qwen3.8 为音乐生成多段 MiniMax-H3 MTV 分镜描述"},
+			{Method: "POST", Path: "/api/music/mtv/tasks", Summary: "联合 YuE2 歌曲与 MiniMax-H3 文生/图生视频合成完整 MTV MP4"},
 			{Method: "GET", Path: "/api/npu5/status", Summary: "查询 NPU 5 当前常驻/4K 模式与切换进度"},
 			{Method: "POST", Path: "/api/npu5/switch", Summary: "白名单切换 NPU 5 模式（dual-resident / h3-image-4k）"},
-			{Method: "GET", Path: "/api/status", Summary: "探测 5 大模型健康状态与 NPU 5 模式摘要"},
-			{Method: "GET", Path: "/api/endpoints", Summary: "获取 5 大模型网关、直连地址与当前 API Key"},
+			{Method: "GET", Path: "/api/status", Summary: "探测 6 大模型健康状态与 NPU 5 模式摘要"},
+			{Method: "GET", Path: "/api/endpoints", Summary: "获取 6 大模型网关、直连地址与当前 API Key"},
+			{Method: "GET", Path: "/api/loras", Summary: "查询各底座当前已加载且可用的 LoRA 列表与作用说明"},
 			{Method: "PUT", Path: "/api/endpoints/keys", Summary: "在线热修改或随机重置各模型与 WebUI 密钥"},
 		},
 	}

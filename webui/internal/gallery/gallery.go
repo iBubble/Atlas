@@ -2,6 +2,7 @@ package gallery
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,34 +12,79 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-// ItemMetadata is persisted alongside generated images and videos as <filename>.json.
+// ItemMetadata is persisted alongside generated images, videos, and music as <filename>.json.
 type ItemMetadata struct {
 	Filename  string         `json:"filename"`
 	MediaType string         `json:"media_type"`
 	URL       string         `json:"url"`
+	ThumbURL  string         `json:"thumb_url,omitempty"`
 	Prompt    string         `json:"prompt"`
 	Model     string         `json:"model,omitempty"`
+	Style     string         `json:"style,omitempty"`
+	Lyrics    string         `json:"lyrics,omitempty"`
+	ABC       string         `json:"abc,omitempty"`
+	DurationS float64        `json:"duration_s,omitempty"`
 	Params    map[string]any `json:"params,omitempty"`
 	SizeBytes int64          `json:"size_bytes"`
 	CreatedAt string         `json:"created_at"`
 }
 
-// Store manages reading, writing, listing, and serving persisted media outputs.
-type Store struct {
-	baseDir string
+func init() {
+	for ext, typ := range map[string]string{
+		".flac": "audio/flac",
+		".wav":  "audio/wav",
+		".mp3":  "audio/mpeg",
+	} {
+		_ = mime.AddExtensionType(ext, typ)
+	}
 }
 
-// NewStore creates a Store rooted at baseDir and ensures images/ and videos/ exist.
+// Store manages reading, writing, listing, and serving persisted media outputs.
+type Store struct {
+	baseDir       string
+	thumbMu       sync.Mutex
+	thumbInflight map[string]*thumbCall
+	videoThumbFn  func(ctx context.Context, filename string) ([]byte, error)
+}
+
+// NewStore creates a Store rooted at baseDir and ensures images/, videos/, music/, and .thumbs/ exist.
 func NewStore(baseDir string) (*Store, error) {
-	for _, sub := range []string{"images", "videos"} {
+	for _, sub := range []string{
+		"images", "videos", "music",
+		filepath.Join(".thumbs", "images"),
+		filepath.Join(".thumbs", "videos"),
+	} {
 		if err := os.MkdirAll(filepath.Join(baseDir, sub), 0o750); err != nil {
 			return nil, fmt.Errorf("create output subdir %s: %w", sub, err)
 		}
 	}
-	return &Store{baseDir: baseDir}, nil
+	return &Store{
+		baseDir:       baseDir,
+		thumbInflight: make(map[string]*thumbCall),
+	}, nil
+}
+
+// SetVideoThumbFunc registers the callback used to extract JPEG thumbnails for video files.
+func (s *Store) SetVideoThumbFunc(fn func(ctx context.Context, filename string) ([]byte, error)) {
+	s.thumbMu.Lock()
+	defer s.thumbMu.Unlock()
+	s.videoThumbFn = fn
+}
+
+func thumbURLFor(mediaType, filename string) string {
+	if mediaType == "images" || mediaType == "videos" {
+		return fmt.Sprintf("/outputs/%s/%s?thumb=1", mediaType, filename)
+	}
+	return ""
+}
+
+// BaseDir returns the root outputs directory managed by the store.
+func (s *Store) BaseDir() string {
+	return s.baseDir
 }
 
 // Save writes media bytes and sidecar JSON metadata atomically.
@@ -53,6 +99,7 @@ func (s *Store) Save(mediaType, filename string, data []byte, meta ItemMetadata)
 	meta.Filename = filename
 	meta.MediaType = mediaType
 	meta.URL = fmt.Sprintf("/outputs/%s/%s", mediaType, filename)
+	meta.ThumbURL = thumbURLFor(mediaType, filename)
 	meta.SizeBytes = int64(len(data))
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = time.Now().Format(time.RFC3339)
@@ -62,10 +109,10 @@ func (s *Store) Save(mediaType, filename string, data []byte, meta ItemMetadata)
 	return meta, nil
 }
 
-// List enumerates saved images and/or videos sorted newest first.
+// List enumerates saved images, videos, and/or music sorted newest first.
 func (s *Store) List(filterType string) ([]ItemMetadata, error) {
-	dirs := []string{"images", "videos"}
-	if filterType == "images" || filterType == "videos" {
+	dirs := []string{"images", "videos", "music"}
+	if filterType == "images" || filterType == "videos" || filterType == "music" {
 		dirs = []string{filterType}
 	}
 	items := make([]ItemMetadata, 0)
@@ -100,6 +147,7 @@ func (s *Store) loadMeta(mediaType, filename string, info os.FileInfo) ItemMetad
 			m.Filename = filename
 			m.MediaType = mediaType
 			m.URL = fmt.Sprintf("/outputs/%s/%s", mediaType, filename)
+			m.ThumbURL = thumbURLFor(mediaType, filename)
 			m.SizeBytes = info.Size()
 			return m
 		}
@@ -108,6 +156,7 @@ func (s *Store) loadMeta(mediaType, filename string, info os.FileInfo) ItemMetad
 		Filename:  filename,
 		MediaType: mediaType,
 		URL:       fmt.Sprintf("/outputs/%s/%s", mediaType, filename),
+		ThumbURL:  thumbURLFor(mediaType, filename),
 		SizeBytes: info.Size(),
 		CreatedAt: info.ModTime().Format(time.RFC3339),
 	}
@@ -135,6 +184,9 @@ func (s *Store) HandleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter := strings.TrimSpace(r.URL.Query().Get("type"))
+		if filter == "" {
+			filter = strings.TrimSpace(r.URL.Query().Get("kind"))
+		}
 		items, err := s.List(filter)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -174,7 +226,25 @@ func (s *Store) Delete(mediaType, filename string) error {
 		return err
 	}
 	_ = os.Remove(target + ".json")
+	_ = os.Remove(filepath.Join(s.baseDir, ".thumbs", mediaType, filename+".jpg"))
 	return nil
+}
+
+// ReadFile safely reads a persisted media file and its metadata after path validation.
+func (s *Store) ReadFile(mediaType, filename string) ([]byte, ItemMetadata, error) {
+	if err := validateMediaPath(mediaType, filename); err != nil {
+		return nil, ItemMetadata{}, err
+	}
+	target := filepath.Join(s.baseDir, mediaType, filename)
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, ItemMetadata{}, err
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return nil, ItemMetadata{}, err
+	}
+	return data, s.loadMeta(mediaType, filename, info), nil
 }
 
 // HandleFile serves GET /outputs/{type}/{filename} with Range support for video playback.
@@ -195,6 +265,10 @@ func (s *Store) HandleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if tv := strings.TrimSpace(r.URL.Query().Get("thumb")); (tv == "1" || strings.EqualFold(tv, "true")) && (mediaType == "images" || mediaType == "videos") {
+		s.handleThumb(w, r, mediaType, filename, target)
+		return
+	}
 	if dl := strings.TrimSpace(r.URL.Query().Get("download")); dl == "1" || strings.EqualFold(dl, "true") {
 		if disp := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); disp != "" {
 			w.Header().Set("Content-Disposition", disp)
@@ -204,7 +278,7 @@ func (s *Store) HandleFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateMediaPath(mediaType, filename string) error {
-	if mediaType != "images" && mediaType != "videos" {
+	if mediaType != "images" && mediaType != "videos" && mediaType != "music" {
 		return fmt.Errorf("invalid media type")
 	}
 	if filename == "" || filename != filepath.Base(filename) || strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
@@ -218,10 +292,16 @@ func validateMediaPath(mediaType, filename string) error {
 
 func isAllowedExt(mediaType, filename string) bool {
 	ext := strings.ToLower(filepath.Ext(filename))
-	if mediaType == "images" {
+	switch mediaType {
+	case "images":
 		return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp"
+	case "videos":
+		return ext == ".mp4" || ext == ".webm"
+	case "music":
+		return ext == ".flac" || ext == ".wav" || ext == ".mp3"
+	default:
+		return false
 	}
-	return ext == ".mp4" || ext == ".webm"
 }
 
 type batchDeleteItem struct {
@@ -260,8 +340,10 @@ func (s *Store) HandleBatchDelete(w http.ResponseWriter, r *http.Request) {
 			dirs = []string{"images"}
 		case "videos":
 			dirs = []string{"videos"}
+		case "music":
+			dirs = []string{"music"}
 		case "all":
-			dirs = []string{"images", "videos"}
+			dirs = []string{"images", "videos", "music"}
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "无效的清空分类 (clear_type)"})

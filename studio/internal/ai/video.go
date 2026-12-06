@@ -5,9 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"mime/multipart"
-	"net/http"
 	"strconv"
 	"strings"
 )
@@ -22,6 +21,7 @@ type H3VideoRequest struct {
 	AspectRatio string
 	Seed        int64
 	TurboMode   string // "" | "none" | "fl2v_4step"
+	AntiLiquify bool
 	Refs        []RefImageFile
 }
 
@@ -32,18 +32,18 @@ type H3VideoResponse struct {
 	PeakMemoryMB   string
 }
 
-// GenerateH3Video 调用 MiniMax-H3 (:29102/v1/videos/sync) 执行首帧/首尾帧图生视频。
+// GenerateH3Video 通过 MiniMax-H3 原生异步接口 (:29102/v1/videos，必要时回退 /v1/videos/sync) 执行首帧/首尾帧图生视频。
 func (c *Client) GenerateH3Video(ctx context.Context, in H3VideoRequest) (*H3VideoResponse, error) {
 	if len(in.Refs) == 0 {
 		return nil, fmt.Errorf("图生视频至少需要 1 张首帧参考图")
 	}
-	fps := in.FPS
-	if fps <= 0 {
-		fps = 24
-	}
+	const fps = 24
 	dur := in.Duration
-	if dur <= 0 {
+	if dur == 0 {
 		dur = 5
+	}
+	if math.IsNaN(dur) || math.IsInf(dur, 0) || dur < 4 || dur > 15 {
+		return nil, fmt.Errorf("MiniMax-H3 视频时长必须在 4 至 15 秒之间，当前: %.2f", dur)
 	}
 	flowShift := in.FlowShift
 	if flowShift <= 0 {
@@ -91,6 +91,9 @@ func (c *Client) GenerateH3Video(ctx context.Context, in H3VideoRequest) (*H3Vid
 	} else {
 		extra["sampler_mode"] = "res_multistep"
 	}
+	if in.AntiLiquify {
+		extra["anti_liquify"] = true
+	}
 	if len(in.Refs) >= 2 {
 		extra["frame_indices"] = []int{0, -1}
 		in.Refs = in.Refs[:2]
@@ -115,31 +118,5 @@ func (c *Client) GenerateH3Video(ctx context.Context, in H3VideoRequest) (*H3Vid
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.VideoBaseURL+"/v1/videos/sync", &buf)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("无法连接 MiniMax-H3 视频服务: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s", readUpstreamError(resp.Body, resp.StatusCode))
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
-	if err != nil {
-		return nil, fmt.Errorf("读取视频响应失败: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("MiniMax-H3 返回空视频数据")
-	}
-	return &H3VideoResponse{
-		VideoBytes:     data,
-		InferenceTimeS: resp.Header.Get("X-Inference-Time-S"),
-		PeakMemoryMB:   resp.Header.Get("X-Peak-Memory-MB"),
-	}, nil
+	return submitAndAwaitH3Video(ctx, c.HTTPClient, c.VideoBaseURL, mw.FormDataContentType(), buf.Bytes())
 }

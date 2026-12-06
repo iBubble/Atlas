@@ -2,14 +2,26 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"srvor-webui/internal/gallery"
+	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/subtitle"
 	"srvor-webui/internal/tasks"
+	"srvor-webui/internal/voiceclone"
+)
+
+const (
+	minimaxH3FixedFPS    = 24
+	minimaxH3MinDuration = 4.0
+	minimaxH3MaxDuration = 15.0
 )
 
 type videoJobInput struct {
@@ -28,15 +40,18 @@ type videoJobInput struct {
 	Seed            string
 	SeedAuto        bool
 	AutoExpand      bool
+	AntiLiquify     bool
+	LipSync         bool
 	SubtitleEnabled bool
 	SubtitleLangs   []string
 	TurboMode       string
 	LoraPath        string
+	Lora            *resolvedProxyLora
 	AudioRefURL     string
 	Refs            []uploadedFile
 }
 
-// VideoProxy handles MiniMax-H3 asynchronous audio-video generation via /v1/videos/sync.
+// VideoProxy 通过上游原生异步接口 /v1/videos（必要时回退 /v1/videos/sync）处理 MiniMax-H3 音视频生成。
 type VideoProxy struct {
 	baseURL        string
 	turboFL2VPath  string
@@ -48,17 +63,19 @@ type VideoProxy struct {
 	store          *gallery.Store
 	expander       *PromptExpander
 	subtitles      *subtitle.Client
+	voiceClone     *voiceclone.Client
+	loras          atomic.Pointer[loras.Registry]
 }
 
-// NewVideoProxy builds a VideoProxy with long HTTP timeout (e.g. 1800s).
+// NewVideoProxy 构建 VideoProxy（timeout<=0 时表示不限总超时，仅限制建连超时）。
 func NewVideoProxy(baseURL, turboFL2V, turboRef2V string, maxBytes int64, timeout time.Duration, tm *tasks.Manager, store *gallery.Store) *VideoProxy {
 	return &VideoProxy{
 		baseURL:        strings.TrimRight(baseURL, "/"),
 		turboFL2VPath:  turboFL2V,
 		turboRef2VPath: turboRef2V,
 		maxBytes:       maxBytes,
-		timeout:        timeout,
-		client:         &http.Client{Timeout: timeout},
+		timeout:        max(0, timeout),
+		client:         newUpstreamHTTPClient(timeout),
 		tasks:          tm,
 		store:          store,
 	}
@@ -74,7 +91,17 @@ func (p *VideoProxy) SetSubtitleClient(c *subtitle.Client) {
 	p.subtitles = c
 }
 
-// HandleSubmit accepts POST /api/videos/tasks and enqueues an async /v1/videos/sync job.
+// SetVoiceCloneClient attaches an optional CPU Demucs vocal separation client for video lip-sync.
+func (p *VideoProxy) SetVoiceCloneClient(c *voiceclone.Client) {
+	p.voiceClone = c
+}
+
+// SetLoraRegistry 挂载动态 LoRA 注册中心。
+func (p *VideoProxy) SetLoraRegistry(r *loras.Registry) {
+	p.loras.Store(r)
+}
+
+// HandleSubmit 接收 POST /api/videos/tasks 并将任务加入后台异步队列。
 func (p *VideoProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "仅支持 POST 方法"})
@@ -106,6 +133,8 @@ func (p *VideoProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 		"seed":                in.Seed,
 		"seed_auto":           in.SeedAuto,
 		"auto_expand":         in.AutoExpand,
+		"anti_liquify":        in.AntiLiquify,
+		"lip_sync":            in.LipSync,
 		"subtitle_enabled":    in.SubtitleEnabled,
 		"subtitle_langs":      in.SubtitleLangs,
 		"original_prompt":     in.Prompt,
@@ -113,6 +142,7 @@ func (p *VideoProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 	if in.Width > 0 && in.Height > 0 {
 		params["resolution"] = strconv.Itoa(in.Width) + "x" + strconv.Itoa(in.Height)
 	}
+	applyLoraMeta(params, in.Lora)
 
 	task := p.tasks.Submit("video", in.Prompt, params, p.timeout, func(ctx context.Context) (map[string]any, error) {
 		return p.execute(ctx, in, params)
@@ -133,7 +163,13 @@ func (p *VideoProxy) parseVideoInput(r *http.Request) (videoJobInput, string) {
 		return videoJobInput{}, "不支持的任务类型，仅支持 t2va / fl2va / ref2va"
 	}
 
-	refs, err := readMultipartFiles(r, "references", 8)
+	maxRefFiles := 8
+	maxRefBytes := int64(25 << 20)
+	if taskType == "ref2va" {
+		maxRefFiles = 12
+		maxRefBytes = 52 << 20
+	}
+	refs, err := readMultipartFilesWithLimit(r, "references", maxRefFiles, maxRefBytes)
 	if err != nil {
 		return videoJobInput{}, err.Error()
 	}
@@ -141,10 +177,29 @@ func (p *VideoProxy) parseVideoInput(r *http.Request) (videoJobInput, string) {
 		return videoJobInput{}, "FL2VA 模式需要上传 1 张首帧图，或 2 张（首帧 + 尾帧）图"
 	}
 	if taskType == "ref2va" && len(refs) < 1 {
-		return videoJobInput{}, "Ref2VA 模式需要至少上传 1 张参考图"
+		return videoJobInput{}, "Ref2VA 模式需要至少上传 1 张参考图或参考视频"
 	}
 
 	turboMode := strings.ToLower(strings.TrimSpace(r.FormValue("turbo_mode")))
+	loraID := strings.TrimSpace(r.FormValue("lora_id"))
+	var resolvedLora *resolvedProxyLora
+	if loraID != "" {
+		var loraErr error
+		resolvedLora, loraErr = resolveProxyLora(p.loras.Load(), keys.TargetVideo, loraID, r.FormValue("lora_scale"), nil)
+		if loraErr != nil {
+			return videoJobInput{}, loraErr.Error()
+		}
+		if len(resolvedLora.Spec.Tasks) > 0 && !containsTaskFold(resolvedLora.Spec.Tasks, taskType) {
+			return videoJobInput{}, fmt.Sprintf("LoRA %q 仅适用于 %s 任务，当前任务为 %s", resolvedLora.Spec.Name, strings.Join(resolvedLora.Spec.Tasks, "/"), taskType)
+		}
+		if resolvedLora.Spec.ID == "turbo4" || (resolvedLora.Spec.Kind == "turbo" && containsTaskFold(resolvedLora.Spec.Tasks, "fl2va")) {
+			turboMode = "fl2v_4step"
+		} else if resolvedLora.Spec.ID == "turbo8" || (resolvedLora.Spec.Kind == "turbo" && containsTaskFold(resolvedLora.Spec.Tasks, "ref2va")) {
+			turboMode = "ref2v_8step"
+		} else {
+			turboMode = "none"
+		}
+	}
 	sampler := strings.ToLower(strings.TrimSpace(r.FormValue("sampler_mode")))
 	if sampler != "euler" && sampler != "res_multistep" {
 		sampler = "res_multistep"
@@ -167,11 +222,21 @@ func (p *VideoProxy) parseVideoInput(r *http.Request) (videoJobInput, string) {
 		return videoJobInput{}, "启用同步硬字幕时，请至少勾选一种字幕语言（中文或英文）"
 	}
 
+	durRaw := strings.TrimSpace(r.FormValue("duration"))
+	duration := 5.0
+	if durRaw != "" {
+		parsedDur, err := strconv.ParseFloat(durRaw, 64)
+		if err != nil || math.IsNaN(parsedDur) || math.IsInf(parsedDur, 0) || parsedDur < minimaxH3MinDuration || parsedDur > minimaxH3MaxDuration {
+			return videoJobInput{}, "MiniMax-H3 视频时长必须在 4 至 15 秒之间"
+		}
+		duration = parsedDur
+	}
+
 	in := videoJobInput{
 		TaskType:        taskType,
 		Prompt:          prompt,
-		Duration:        parseFloatDef(r.FormValue("duration"), 5.0),
-		FPS:             parseIntDef(r.FormValue("fps"), 24),
+		Duration:        duration,
+		FPS:             minimaxH3FixedFPS,
 		Steps:           parseIntDef(r.FormValue("num_inference_steps"), 21),
 		FlowShift:       parseFloatDef(r.FormValue("flow_shift"), 12.0),
 		AudioFlowShift:  parseFloatDef(r.FormValue("audio_flow_shift"), 3.0),
@@ -183,14 +248,26 @@ func (p *VideoProxy) parseVideoInput(r *http.Request) (videoJobInput, string) {
 		Seed:            seedRaw,
 		SeedAuto:        seedAuto,
 		AutoExpand:      parseBoolForm(r.FormValue("auto_expand")),
+		AntiLiquify:     parseBoolForm(r.FormValue("anti_liquify")),
+		LipSync:         parseBoolForm(r.FormValue("lip_sync")),
 		SubtitleEnabled: subEnabled,
 		SubtitleLangs:   subLangs,
 		TurboMode:       turboMode,
 		LoraPath:        strings.TrimSpace(r.FormValue("lora_path")),
+		Lora:            resolvedLora,
 		AudioRefURL:     strings.TrimSpace(r.FormValue("audio_reference_url")),
 		Refs:            refs,
 	}
 	return in, ""
+}
+
+func containsTaskFold(tasks []string, target string) bool {
+	for _, t := range tasks {
+		if strings.EqualFold(strings.TrimSpace(t), target) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseIntDef(raw string, def int) int {

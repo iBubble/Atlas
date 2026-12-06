@@ -17,6 +17,7 @@ const (
 	TargetI2I   = "i2i"
 	TargetImage = "image"
 	TargetVideo = "video"
+	TargetMusic = "music"
 	TargetWebUI = "webui"
 
 	minKeyLen = 8
@@ -25,7 +26,7 @@ const (
 
 var (
 	// ErrInvalidTarget indicates an unsupported API key target.
-	ErrInvalidTarget = errors.New("不支持的密钥目标，仅支持 llm / t2i / i2i / image / video / webui")
+	ErrInvalidTarget = errors.New("不支持的密钥目标，仅支持 llm / t2i / i2i / image / video / music / webui")
 	// ErrInvalidKey indicates a key failed length or printable-ASCII validation.
 	ErrInvalidKey = errors.New("API Key 须为 8~128 位可见 ASCII 字符（不含空格、换行或控制字符）")
 )
@@ -36,6 +37,7 @@ type persistedKeys struct {
 	I2I       string `json:"i2i"`
 	Image     string `json:"image"`
 	Video     string `json:"video"`
+	Music     string `json:"music"`
 	WebUI     string `json:"webui,omitempty"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -47,6 +49,7 @@ type Snapshot struct {
 	I2I       string `json:"i2i"`
 	Image     string `json:"image"`
 	Video     string `json:"video"`
+	Music     string `json:"music"`
 	WebUI     string `json:"webui"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -92,10 +95,10 @@ func ValidateKey(raw string) (string, error) {
 	return trimmed, nil
 }
 
-// IsValidTarget checks whether target is one of llm, t2i, i2i, image, video, or webui.
+// IsValidTarget checks whether target is one of llm, t2i, i2i, image, video, music, or webui.
 func IsValidTarget(target string) bool {
 	switch target {
-	case TargetLLM, TargetT2I, TargetI2I, TargetImage, TargetVideo, TargetWebUI:
+	case TargetLLM, TargetT2I, TargetI2I, TargetImage, TargetVideo, TargetMusic, TargetWebUI:
 		return true
 	default:
 		return false
@@ -116,6 +119,7 @@ func (s *Store) Snapshot() Snapshot {
 		I2I:       s.data.I2I,
 		Image:     s.data.Image,
 		Video:     s.data.Video,
+		Music:     s.data.Music,
 		WebUI:     webui,
 		UpdatedAt: s.data.UpdatedAt,
 	}
@@ -135,6 +139,8 @@ func (s *Store) Get(target string) string {
 		return snap.Image
 	case TargetVideo:
 		return snap.Video
+	case TargetMusic:
+		return snap.Music
 	case TargetWebUI:
 		return snap.WebUI
 	default:

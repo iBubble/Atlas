@@ -61,6 +61,8 @@ func TestServerAuthMediaAndWorkflow(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"b64_json": b64}}})
 		case "/v1/videos/sync":
 			_, _ = w.Write([]byte("mock-mp4-data"))
+		default:
+			http.NotFound(w, r)
 		}
 	}))
 	defer aiMock.Close()

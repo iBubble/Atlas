@@ -2,6 +2,7 @@ package npu5
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,21 @@ func TestControllerStatusSwitchAndGuards(t *testing.T) {
 				"target_mode":   "",
 				"stage":         "idle",
 				"weights_ready": map[string]bool{"z_image": true, "qwen_edit": false, "h3_image": true},
+			})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/telemetry" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available":    true,
+				"collected_at": "2026-12-06T07:00:00Z",
+				"age_seconds":  1.2,
+				"npu5_mode":    "dual-resident",
+				"npus": []map[string]any{
+					{"id": 4, "name": "910B4-1", "health": "OK", "power_w": 95.6, "temp_c": 39.0, "bus_id": "0000:01:00.0", "aicore_pct": 0.0, "hbm_used_mb": 58057, "hbm_total_mb": 65536, "process_count": 1},
+					{"id": 6, "name": "910B4-1", "health": "OK", "power_w": 353.1, "temp_c": 68.0, "bus_id": "0000:41:00.0", "aicore_pct": 99.0, "hbm_used_mb": 24270, "hbm_total_mb": 65536, "process_count": 1},
+				},
+				"cpu":    map[string]any{"cores": 192, "used_pct": 12.5, "load1": 4.2},
+				"memory": map[string]any{"total_gb": 1006.3, "used_gb": 850.0, "avail_gb": 156.3, "used_pct": 84.5},
 			})
 			return
 		}
@@ -99,5 +115,15 @@ func TestControllerStatusSwitchAndGuards(t *testing.T) {
 	_ = json.Unmarshal(recOff.Body.Bytes(), &offSt)
 	if offSt.Available {
 		t.Fatalf("expected Available=false when switchd offline: %+v", offSt)
+	}
+
+	// 6. GetTelemetry succeeds with token and degrades gracefully when offline
+	tel := ctrl.GetTelemetry(context.Background())
+	if !tel.Available || tel.NPU5Mode != ModeDualResident || len(tel.NPUs) != 2 || tel.NPUs[1].PowerW == nil || *tel.NPUs[1].PowerW != 353.1 || tel.CPU.Cores != 192 {
+		t.Fatalf("unexpected telemetry: %+v", tel)
+	}
+	offTel := offlineCtrl.GetTelemetry(context.Background())
+	if offTel.Available || offTel.Error == "" {
+		t.Fatalf("expected offline telemetry degradation, got %+v", offTel)
 	}
 }

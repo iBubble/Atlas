@@ -21,7 +21,9 @@ func TestEditorAutoBGMVoiceoverAndDefaultZImage(t *testing.T) {
 		}
 		if r.URL.Path == "/v1/videos/sync" {
 			_, _ = w.Write([]byte("mock-mp4"))
+			return
 		}
+		http.NotFound(w, r)
 	}))
 	defer aiMock.Close()
 

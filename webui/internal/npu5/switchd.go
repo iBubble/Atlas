@@ -43,6 +43,49 @@ type Status struct {
 	Error        string                 `json:"error,omitempty"`
 }
 
+// NPUCardInfo 描述单张昇腾 NPU 卡的功耗、温度、AICore 与 HBM 显存只读遥测信息。
+type NPUCardInfo struct {
+	ID           int      `json:"id"`
+	Name         string   `json:"name"`
+	Health       string   `json:"health"`
+	PowerW       *float64 `json:"power_w"`
+	TempC        *float64 `json:"temp_c"`
+	BusID        string   `json:"bus_id"`
+	AICorePct    *float64 `json:"aicore_pct"`
+	HBMUsedMB    int64    `json:"hbm_used_mb"`
+	HBMTotalMB   int64    `json:"hbm_total_mb"`
+	ProcessCount int      `json:"process_count"`
+}
+
+// HostCPUInfo 描述宿主机 CPU 核数、采样利用率及系统平均负载。
+type HostCPUInfo struct {
+	Cores   int     `json:"cores"`
+	UsedPct float64 `json:"used_pct"`
+	Load1   float64 `json:"load1"`
+	Load5   float64 `json:"load5"`
+	Load15  float64 `json:"load15"`
+}
+
+// HostMemoryInfo 描述宿主机物理内存使用状态。
+type HostMemoryInfo struct {
+	TotalGB float64 `json:"total_gb"`
+	UsedGB  float64 `json:"used_gb"`
+	AvailGB float64 `json:"avail_gb"`
+	UsedPct float64 `json:"used_pct"`
+}
+
+// HostTelemetry 对应宿主机 switchd GET /telemetry 的返回快照。
+type HostTelemetry struct {
+	Available   bool           `json:"available"`
+	CollectedAt string         `json:"collected_at,omitempty"`
+	AgeSeconds  float64        `json:"age_seconds"`
+	NPU5Mode    string         `json:"npu5_mode,omitempty"`
+	NPUs        []NPUCardInfo  `json:"npus"`
+	CPU         HostCPUInfo    `json:"cpu"`
+	Memory      HostMemoryInfo `json:"memory"`
+	Error       string         `json:"error,omitempty"`
+}
+
 // BusyChecker checks whether NPU 5 currently has queued or running WebUI generation tasks.
 type BusyChecker interface {
 	HasActiveKinds(kinds ...string) bool

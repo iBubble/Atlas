@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -20,10 +21,10 @@ type Client struct {
 	HTTPClient      *http.Client
 }
 
-// NewClient 初始化 AI 上游服务客户端。
+// NewClient 初始化 AI 上游服务客户端；timeout<=0 时不限单次请求总超时（仅限制 TCP 建连超时为 10s）。
 func NewClient(llmURL, zImageURL, qwenEditURL, videoURL, turboFL2VPath string, timeout time.Duration) *Client {
-	if timeout <= 0 {
-		timeout = 30 * time.Minute
+	if timeout < 0 {
+		timeout = 0
 	}
 	return &Client{
 		LLMBaseURL:      strings.TrimRight(llmURL, "/"),
@@ -31,7 +32,14 @@ func NewClient(llmURL, zImageURL, qwenEditURL, videoURL, turboFL2VPath string, t
 		QwenEditBaseURL: strings.TrimRight(qwenEditURL, "/"),
 		VideoBaseURL:    strings.TrimRight(videoURL, "/"),
 		TurboFL2VPath:   turboFL2VPath,
-		HTTPClient:      &http.Client{Timeout: timeout},
+		HTTPClient: &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				DialContext:     (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				MaxIdleConns:    32,
+				IdleConnTimeout: 90 * time.Second,
+			},
+		},
 	}
 }
 

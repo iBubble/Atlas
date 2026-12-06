@@ -2,7 +2,7 @@ import * as pdfjsLib from "/vendor/pdfjs/pdf.min.mjs";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
 
-export const MAX_PDF_BYTES = 50 * 1024 * 1024;
+export const MAX_PDF_BYTES = 200 * 1024 * 1024;
 export const DEFAULT_MAX_IMAGE_PAGES = 10;
 export const MAX_IMAGE_PAGES_LIMIT = 16;
 export const MAX_TEXT_ONLY_PAGES = 60;
@@ -104,7 +104,7 @@ async function renderPageImage(page, lossless) {
 
 export async function extractPdfFile(file, opts = {}) {
   if (!file) throw new Error("未选择 PDF 文件");
-  if ((file.size || 0) > MAX_PDF_BYTES) throw new Error(`${file.name} 超过 50MB PDF 上限`);
+  if ((file.size || 0) > MAX_PDF_BYTES) throw new Error(`${file.name} 超过 200MB PDF 上限`);
   const mode = opts.mode === "text" || opts.mode === "image" ? opts.mode : "both";
   const pageRange = String(opts.pageRange || "").trim();
   const lossless = Boolean(opts.lossless);

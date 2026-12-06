@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"srvor-webui/internal/gallery"
+	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/tasks"
 )
 
@@ -31,6 +34,7 @@ type ImageProxy struct {
 	tasks    *tasks.Manager
 	store    *gallery.Store
 	expander *PromptExpander
+	loras    atomic.Pointer[loras.Registry]
 }
 
 // NewImageProxy constructs an ImageProxy backed by the async task manager and gallery store.
@@ -38,8 +42,8 @@ func NewImageProxy(baseURL string, maxBytes int64, timeout time.Duration, tm *ta
 	return &ImageProxy{
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		maxBytes: maxBytes,
-		timeout:  timeout,
-		client:   &http.Client{Timeout: timeout},
+		timeout:  max(0, timeout),
+		client:   newUpstreamHTTPClient(timeout),
 		tasks:    tm,
 		store:    store,
 	}
@@ -48,6 +52,11 @@ func NewImageProxy(baseURL string, maxBytes int64, timeout time.Duration, tm *ta
 // SetPromptExpander attaches an optional Qwen3.8 prompt expander for automatic prompt enrichment.
 func (p *ImageProxy) SetPromptExpander(e *PromptExpander) {
 	p.expander = e
+}
+
+// SetLoraRegistry 挂载动态 LoRA 注册中心。
+func (p *ImageProxy) SetLoraRegistry(r *loras.Registry) {
+	p.loras.Store(r)
 }
 
 // HandleSubmit accepts POST /api/images/tasks (multipart/form-data) and schedules image generation.
@@ -80,11 +89,24 @@ func (p *ImageProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	stepsRaw := strings.TrimSpace(r.FormValue("num_inference_steps"))
 	autoExpand := parseBoolForm(r.FormValue("auto_expand"))
+	resolvedLora, err := resolveProxyLora(p.loras.Load(), keys.TargetImage, r.FormValue("lora_id"), r.FormValue("lora_scale"), nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 
 	refs, err := readMultipartFiles(r, "images", 16)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
+	}
+	for i := range refs {
+		norm, normErr := normalizeStaticReferenceImage(refs[i])
+		if normErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": normErr.Error()})
+			return
+		}
+		refs[i] = norm
 	}
 
 	mode := "t2i"
@@ -104,14 +126,15 @@ func (p *ImageProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {
 	if stepsRaw != "" {
 		metaParams["num_inference_steps"] = stepsRaw
 	}
+	applyLoraMeta(metaParams, resolvedLora)
 
 	task := p.tasks.Submit("image", prompt, metaParams, p.timeout, func(ctx context.Context) (map[string]any, error) {
-		return p.execute(ctx, prompt, size, outFmt, seedRaw, stepsRaw, autoExpand, refs, metaParams)
+		return p.execute(ctx, prompt, size, outFmt, seedRaw, stepsRaw, autoExpand, refs, resolvedLora, metaParams)
 	})
 	writeJSON(w, http.StatusAccepted, task)
 }
 
-func (p *ImageProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, autoExpand bool, refs []uploadedFile, params map[string]any) (map[string]any, error) {
+func (p *ImageProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, autoExpand bool, refs []uploadedFile, lora *resolvedProxyLora, params map[string]any) (map[string]any, error) {
 	started := time.Now()
 	taskID := tasks.TaskIDFromContext(ctx)
 	effectivePrompt := prompt
@@ -142,9 +165,9 @@ func (p *ImageProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw,
 	var req *http.Request
 	var err error
 	if len(refs) == 0 {
-		req, err = p.buildT2IRequest(ctx, effectivePrompt, size, outFmt, seedRaw, stepsRaw)
+		req, err = p.buildT2IRequest(ctx, effectivePrompt, size, outFmt, seedRaw, stepsRaw, lora)
 	} else {
-		req, err = p.buildEditRequest(ctx, effectivePrompt, size, outFmt, seedRaw, stepsRaw, refs)
+		req, err = p.buildEditRequest(ctx, effectivePrompt, size, outFmt, seedRaw, stepsRaw, refs, lora)
 	}
 	if err != nil {
 		return nil, err
@@ -207,7 +230,7 @@ func (p *ImageProxy) execute(ctx context.Context, prompt, size, outFmt, seedRaw,
 	}, nil
 }
 
-func (p *ImageProxy) buildT2IRequest(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string) (*http.Request, error) {
+func (p *ImageProxy) buildT2IRequest(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, lora *resolvedProxyLora) (*http.Request, error) {
 	body := map[string]any{
 		"prompt":          prompt,
 		"n":               1,
@@ -221,6 +244,9 @@ func (p *ImageProxy) buildT2IRequest(ctx context.Context, prompt, size, outFmt, 
 	if v, err := strconv.Atoi(stepsRaw); err == nil && v > 0 {
 		body["num_inference_steps"] = v
 	}
+	if loraPayload := buildLoraUpstreamPayload(lora); loraPayload != nil {
+		body["lora"] = loraPayload
+	}
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/images/generations", bytes.NewReader(raw))
 	if err != nil {
@@ -230,7 +256,7 @@ func (p *ImageProxy) buildT2IRequest(ctx context.Context, prompt, size, outFmt, 
 	return req, nil
 }
 
-func (p *ImageProxy) buildEditRequest(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, refs []uploadedFile) (*http.Request, error) {
+func (p *ImageProxy) buildEditRequest(ctx context.Context, prompt, size, outFmt, seedRaw, stepsRaw string, refs []uploadedFile, lora *resolvedProxyLora) (*http.Request, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("prompt", prompt)
@@ -243,6 +269,10 @@ func (p *ImageProxy) buildEditRequest(ctx context.Context, prompt, size, outFmt,
 	}
 	if v, err := strconv.Atoi(stepsRaw); err == nil && v > 0 {
 		_ = mw.WriteField("num_inference_steps", strconv.Itoa(v))
+	}
+	if loraPayload := buildLoraUpstreamPayload(lora); loraPayload != nil {
+		loraJSON, _ := json.Marshal(loraPayload)
+		_ = mw.WriteField("lora", string(loraJSON))
 	}
 	for _, rf := range refs {
 		part, err := createMediaPart(mw, "image", rf.Name, rf.ContentType)

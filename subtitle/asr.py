@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import wave
 from dataclasses import dataclass
@@ -209,4 +210,57 @@ class ASREngine:
                     continue
                 words.append(WordTiming(start=float(w.start), end=float(w.end), text=wt))
             cues.append(Cue(start=float(seg.start), end=float(seg.end), text=text, words=words))
+        return cues
+
+    def transcribe_singing(self, wav_path: str, lyrics: str = "") -> List[Cue]:
+        """专为带伴奏歌曲人声优化的 ASR：禁用误杀歌声的 VAD，利用歌词词表引导并保留词级时间戳。"""
+        self.ensure_loaded()
+        audio_arr = load_wav_float32(wav_path)
+        if audio_arr.size == 0:
+            return []
+
+        clean_lines = [
+            ln.strip()
+            for ln in (lyrics or "").replace("\r\n", "\n").split("\n")
+            if ln.strip() and not re.match(r"^\[[^\]]+\]$", ln.strip())
+        ]
+        joined = " ".join(clean_lines)
+        has_zh = any("\u4e00" <= ch <= "\u9fff" for ch in joined)
+        has_en = any(("a" <= ch <= "z") or ("A" <= ch <= "Z") for ch in joined)
+
+        kwargs = {
+            "vad_filter": False,
+            "word_timestamps": True,
+            "beam_size": 5,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.90,
+            "log_prob_threshold": -2.5,
+        }
+        if has_zh and not has_en:
+            kwargs["language"] = "zh"
+            kwargs["initial_prompt"] = "以下是普通话简体中文歌曲歌词。"
+        elif has_en and not has_zh:
+            kwargs["language"] = "en"
+            kwargs["initial_prompt"] = "Clear English song lyrics."
+        elif joined:
+            kwargs["initial_prompt"] = "以下是中英文歌曲歌词。"
+
+        segments, _ = self._model.transcribe(audio_arr, **kwargs)
+        cues: List[Cue] = []
+        for seg in segments:
+            text = re.sub(r"[\u200b\ufeff]+", "", (seg.text or "")).strip()
+            has_alnum = bool(re.search(r"[0-9a-zA-Z\u4e00-\u9fff]", text))
+            dur = max(0.0, float(seg.end) - float(seg.start))
+            if not has_alnum or dur < 0.25:
+                continue
+            words: List[WordTiming] = []
+            for w in getattr(seg, "words", None) or []:
+                wt = re.sub(r"[\u200b\ufeff]+", "", (w.word or "")).strip()
+                if not wt or not re.search(r"[0-9a-zA-Z\u4e00-\u9fff]", wt):
+                    continue
+                words.append(WordTiming(start=float(w.start), end=float(w.end), text=wt))
+            c_start = words[0].start if words else float(seg.start)
+            c_end = words[-1].end if words else float(seg.end)
+            if c_end > c_start + 0.15:
+                cues.append(Cue(start=c_start, end=c_end, text=text, words=words))
         return cues

@@ -1,331 +1,284 @@
-# SRVOR 昇腾多模态大模型综合实验台与独立全栈推理平台
+# SRVOR 昇腾多模态大模型综合实验台 · 按菜单功能全站技术文档
 
-**SRVOR** 是一套面向华为昇腾（Ascend）`Atlas 800I A2` 异构计算节点的独立全栈多模态大模型推理平台。系统部署于计算节点的 `NPU 4–7`（Neural Processing Unit，神经网络处理器）独立隔离栈，与现网生产业务所使用的 `NPU 0–3` 保持物理设备与容器层面彻底隔离。平台集成了 5 大多模态推理引擎、基于 Go 1.24 构建的 WebUI 综合实验台与统一鉴权网关（`srvor-webui`）、**独立纯 CPU 学生设计作业 AI 全链路视频工坊（`srvor-studio`）**、NPU 5 按需热切守护进程（`srvor-npu5-switchd`）、纯 CPU 异步硬字幕边车服务（`srvor-subtitle`），并通过公网 FRP（Fast Reverse Proxy，内网穿透反向代理）向外部客户端稳定提供服务。
-
----
-
-## 1. 核心能力概览
-
-- **学生设计作业 AI 全链路视频工坊（`srvor-studio`）**：独立四步向导应用（`127.0.0.1:29107` -> FRP `:29105`），打通作业图纸到成片全流程：
-  - **Step 1（PDF 解析与多模态节点拆解）**：基于 `pdftoppm`/`pdftotext` 提取分页图文，调用 `Qwen3.8-27B` 分批解析（≤8 页/批，自动关闭思考模式保证结构化 JSON 输出），支持画布局部框选裁切参考图与右侧独立滚动节点提示词编辑；
-  - **Step 2（双引擎节点生图）**：默认采用 `Z-Image-Turbo`（9 步极速出图），可按节点切换 `Qwen-Image-Edit-2511` 局部精修重绘，内置 NPU 5 共享串行信号量防止并发 OOM；
-  - **Step 3（纯净无声图生视频与平滑进度观测）**：对接 `MiniMax-H3` 支持标准 21 步与 `fl2v_4step`（5 步 Turbo，推荐 `flow_shift=6`），导出前零重编码剥离音轨输出纯净无声片段，具备增量日志偏移防回跳、`expectedTqdmTotal` 抗干扰、阶段/总耗时 ETA（Estimated Time of Arrival，预计剩余时间）与排队等待预估；
-  - **Step 4（离线多轨精剪与混音导出）**：内置 16:9 实时预览舞台、9 种兼容 FFmpeg 4.2.4 专业转场与一键批量应用、主标题/场景角标/解说字幕 3 轨防重叠泳道编辑、4 种离线自动合成配乐风格 + 手动配乐/旁白上传与浏览器麦克风录音三路防衰减混音，以及 `1280×720@24fps` MP4 与 SRT/ASS 字幕导出。
-- **多模态对话与专业审图（`Qwen3.8-27B-w8a8`）**：支持文本推理、思考链（`reasoning_content`）、工具调用（Tool Calling）、27 层 ViT（Vision Transformer，视觉变换器）图像与 CAD（Computer-Aided Design，计算机辅助设计）图纸理解；WebUI `/chat` 页面内置离线 `pdfjs-dist@4.10.38` 双通道 PDF 解析，支持图文混合、仅文字或仅图像渲染及页码筛选。
-- **常驻极速文生图（`Z-Image-Turbo`）**：常驻于 `NPU 5` 零 Offload（权重卸载）运行，支持 `1024×1024` 原生中文与英文指令秒级出图；网关层自动补齐 `num_inference_steps=9` 与 `guidance_scale=0.0` 防慢退化。
-- **常驻图生图与语义编辑（`Qwen-Image-Edit-2511`）**：与 `Z-Image-Turbo` 同容器双常驻于 `NPU 5`，支持 1~4 张参考图语义编辑；WebUI 通过 `npu5` 共享串行信号量调度，避免并发显存溢出（OOM）。
-- **按需 4K 超清绘图与精绘（`MiniMax-H3-Image`）**：默认处于零显存待命（`standby`）状态，可通过 WebUI 或 `POST /api/npu5/switch` 经 `srvor-npu5-switchd` 一键热切至 4K 模式，支持文生图与最多 16 张参考图多图编辑，并支持通过 `Qwen3.8-27B` 自动英文扩写提示词。
-- **音视频生成与纯 CPU 硬字幕（`MiniMax-H3` + `srvor-subtitle`）**：运行于 `NPU 6–7` 双卡并行栈，支持文生音视频（`t2va`）、首尾帧生音视频（`fl2va`）与主体参考生音视频（`ref2va`），兼容 Turbo LoRA（Low-Rank Adaptation，低秩自适应）加速；可选开启纯 CPU 硬字幕烧录，基于 `faster-whisper small`（INT8 CPU）ASR（Automatic Speech Recognition，自动语音识别）与 VAD（Voice Activity Detection，语音活动检测）、`Qwen3.8` 校对翻译及 FFmpeg `Noto Sans CJK SC` 烧录中/英/双语硬字幕。
-- **统一工作台与 OpenAI 兼容网关（`srvor-webui`）**：`0 NPU` 隔离容器提供 7 个独立功能页面（`/chat`、`/t2i`、`/i2i`、`/image`、`/video`、`/gallery`、`/api-docs`）以及 `/v1/*` 鉴权代理网关，支持 API Key 毫秒级热更新、SSE（Server-Sent Events，服务端推送事件）流式透传与异步任务进度观测。
+> **计算底座**：华为昇腾 `Atlas 800I A2`（`8 × Ascend 910B4-1 64 GB`，`NPU 4–7` 独立隔离栈，`NPU 0–3` 现网红线区零触碰）
+> **架构模式**：Go 1.24 零 NPU 控制台（`srvor-webui` `:29104`、`srvor-studio` `:29107 -> :29105`）+ 纯 CPU 微服务边车（`srvor-subtitle` `:29196`、`srvor-voiceclone` `:29110`、`srvor-npu5-switchd` `:29195`）+ NPU 4–7 异构大模型栈
 
 ---
 
-## 2. 系统架构
+## 目录
 
-### 2.1 总体拓扑与数据流向
+- [1. 全局基础设施与网络拓扑](#1-全局基础设施与网络拓扑)
+- [2. 按菜单功能分类的技术文档（WebUI 10 大菜单 + 独立工坊）](#2-按菜单功能分类的技术文档webui-10-大菜单--独立工坊)
+  - [菜单 1：多模态对话（`/chat`）](#菜单-1多模态对话chat)
+  - [菜单 2：文生图（`/t2i`）](#菜单-2文生图t2i)
+  - [菜单 3：图生图（`/i2i`）](#菜单-3图生图i2i)
+  - [菜单 4：4K 文生图与改图（`/image`）](#菜单-44k-文生图与改图image)
+  - [菜单 5：音视频生成（`/video`）](#菜单-5音视频生成video)
+  - [菜单 6：白模换角（`/recast`）](#菜单-6白模换角recast)
+  - [菜单 7：音乐创作 & AI MTV 导演工坊（`/music`）](#菜单-7音乐创作--ai-mtv-导演工坊music)
+  - [菜单 8：声音克隆工坊（`/voiceclone`）](#菜单-8声音克隆工坊voiceclone)
+  - [菜单 9：作品画廊（`/gallery`）与免登录展映分享](#菜单-9作品画廊gallery与免登录展映分享)
+  - [菜单 10：API 接口与热改密钥（`/api-docs`）](#菜单-10api-接口与热改密钥api-docs)
+  - [独立工坊：学生设计作业 AI 全链路视频工坊（`srvor-studio`）](#独立工坊学生设计作业-ai-全链路视频工坊srvor-studio)
+- [3. 模型权重盘点、源码结构与运维手册](#3-模型权重盘点源码结构与运维手册)
+
+---
+
+## 1. 全局基础设施与网络拓扑
+
+### 1.1 系统总体拓扑
 
 ```mermaid
 flowchart TB
-  subgraph Client["客户端接入层"]
-    Browser["浏览器用户 (WebUI 7 菜单实验台)"]
-    SDK["第三方 OpenAI SDK / HTTP 客户端"]
+  Client["浏览器 / OpenAI SDK 客户端"] -->|"HTTP :29104 / :29105"| FRPS["公网 FRP (47.103.55.200:7000)"]
+  FRPS --> FRPC["宿主机 frpc 0.72.0 (systemd)"]
+
+  subgraph Host["Atlas 800I A2 (openEuler 22.03 aarch64 · 192核 Kunpeng 920 · 1.0 TiB RAM)"]
+    WebUI["srvor-webui (:29104, Go 1.24, 0 NPU)"]
+    Studio["srvor-studio (:29107 -> FRP :29105, Go 1.24, 纯 CPU)"]
+    Subtitle["srvor-subtitle (:29196, FastAPI + Whisper + ONNX 白模/对口型 + FFmpeg 4.2.4)"]
+    VoiceClone["srvor-voiceclone (:29110, Demucs + CAMPPlus + RMVPE + Seed-VC CPU)"]
+    Switchd["srvor-npu5-switchd (:29195, 按需模式切换)"]
+
+    NPU4["NPU 4: srvor-llm (Qwen3.8-27B-w8a8, :29101)"]
+    NPU5Res["NPU 5 常驻: Z-Image-Turbo (:29103) + Qwen-Image-Edit (:29105)"]
+    NPU5OD["NPU 5 按需: MiniMax-H3-Image 4K (:29106)"]
+    NPU67["NPU 6-7: MiniMax-H3 视频 (:29102) + NPU 7 协驻 YuE2-3B & SheetSage2 (:29109)"]
+    NPU03["NPU 0-3 现网生产红线区（零挂载、严禁触碰）"]
   end
 
-  subgraph PublicFRP["公网 FRP 中转服务器 (47.103.55.200 / frp.liukun.com)"]
-    FRPS["frps 0.67.0 (TCP/KCP :7000, Dashboard :17500)"]
-    PubPorts["公网映射端口 (:29080 SSH / :29081 / :29101-:29105)"]
-    FRPS --- PubPorts
-  end
-
-  subgraph AtlasHost["Atlas 800I A2 计算节点 (openEuler 22.03 aarch64)"]
-    FRPC["frpc 0.72.0 (systemd frpc.service)"]
-
-    subgraph ControlPlane["控制、网关与纯 CPU 边车层 (0 NPU)"]
-      WebUI["srvor-webui (:29104, Go 1.24, FROM scratch)"]
-      Studio["srvor-studio (127.0.0.1:29107 -> FRP :29105, Go 1.24, systemd)"]
-      Switchd["srvor-npu5-switchd (127.0.0.1:29195, systemd)"]
-      Subtitle["srvor-subtitle (127.0.0.1:29196, FastAPI + Whisper CPU)"]
-    end
-
-    subgraph NPU47["NPU 4-7 独立推理栈 (Ascend 910B4-1 64GB x 4)"]
-      LLM["NPU 4: srvor-llm (:29101, Qwen3.8-27B-w8a8)"]
-      NPU5Res["NPU 5 常驻: srvor-z-image (:29103) + 同容器 Qwen-Image-Edit (:29105)"]
-      NPU5OD["NPU 5 按需热切: srvor-h3-image (:29106, MiniMax-H3-Image 4K)"]
-      Video["NPU 6-7: srvor-h3-video (:29102, MiniMax-H3)"]
-      NPU5Res -. "switchd 互斥热切" .-> NPU5OD
-    end
-
-    subgraph NPU03["NPU 0-3 现网生产红线区 (严禁触碰)"]
-      Legacy["现有 MaaS / Qwen3-32B / DeepSeek-R1-70B / OCR (零设备挂载)"]
-    end
-  end
-
-  Browser -->|"HTTP :29104 / :29105"| PubPorts
-  SDK -->|"Bearer / X-API-Key :29104/v1/*"| PubPorts
-  PubPorts -->|"FRP 加密多路复用隧道 :7000"| FRPC
-  FRPC -->|"127.0.0.1:29104 (启用压缩)"| WebUI
-  FRPC -->|"127.0.0.1:29107 (启用压缩)"| Studio
-  FRPC -->|"127.0.0.1:29101..29103 直连"| LLM
-  FRPC -->|"127.0.0.1:29102"| Video
-  FRPC -->|"127.0.0.1:29103"| NPU5Res
-
-  WebUI -->|"对话与提示词扩写"| LLM
-  WebUI -->|"共享 npu5 串行锁"| NPU5Res
-  WebUI -->|"4K 推理代理"| NPU5OD
-  WebUI -->|"1800s 异步音视频队列"| Video
-  WebUI -->|"白名单 Token 鉴权"| Switchd
-  Switchd -->|"Docker 启停控制 NPU 5"| NPU5Res
-  Switchd -->|"Docker 启停控制 NPU 5"| NPU5OD
-  WebUI -->|"POST /v1/subtitles/burn"| Subtitle
-  Subtitle -->|"文本校对与中英互译"| LLM
-  Studio -->|"分批多模态解析 PDF"| LLM
-  Studio -->|"共享 NPU 5 串行锁"| NPU5Res
-  Studio -->|"NPU 6-7 串行图生视频"| Video
+  FRPC --> WebUI
+  FRPC --> Studio
+  WebUI --> NPU4
+  WebUI --> NPU5Res
+  WebUI --> NPU5OD
+  WebUI --> NPU67
+  WebUI --> Subtitle
+  WebUI --> VoiceClone
+  WebUI --> Switchd
+  Subtitle --> NPU4
+  Studio --> NPU4
+  Studio --> NPU5Res
+  Studio --> NPU67
 ```
 
-### 2.2 关键架构设计要点
+### 1.2 硬件节点与 NPU 分配基线
 
-1. **物理隔离与非特权容器基线**：
-   - 所有新增容器均配置 `Privileged=false`、`CapAdd=None`、`SecurityOpt=[label=disable]` 与 `RestartCount=0`，设备挂载严格限定为 `/dev/davinci4..7`，绝不挂载 `/dev/davinci0..3`。
-   - `srvor-webui` 基于 `FROM scratch` 构建单一静态二进制镜像，不挂载任何 NPU 设备节点，通过 `--network host` 与本地后端通信，降低攻击面与内存开销。
-2. **NPU 5 同容器双常驻与按需互斥热切**：
-   - `Ascend Driver 25.2.0` 在非特权模式下限制单张 `/dev/davinciX` 仅可由单个容器独占访问。为此，`Qwen-Image-Edit-2511`（`:29105`）作为同容器协驻进程运行于 `srvor-z-image` 容器内部，无需开启容器特权模式；同时 `srvor-webui` 内置 `npu5` 分组串行信号量（并发上限为 1），确保 `z_image`、`qwen_edit` 与 `image` 不会同时抢占 `NPU 5` HBM（High Bandwidth Memory，高带宽显存）。
-   - 当用户需要 4K 超清绘图时，WebUI 通过 `srvor-npu5-switchd`（`127.0.0.1:29195`，纯 Python 标准库实现、`shell=False`、基于 `/mnt/data/srvor/webui/data/switch_token` 文件鉴权）在 `dual-resident` 与 `h3-image-4k` 两种模式间安全切换。
-3. **统一鉴权网关与毫秒级热改 Key**：
-   - 底层 `vLLM` / `vLLM-Omni` 推理端口（`29101`、`29102`、`29103`、`29105`、`29106`）未开启 `--api-key` 校验；公网与第三方接入建议统一访问 `:29104/v1/*` 网关路径。
-   - 网关使用 `Authorization: Bearer <API_KEY>` 或 `X-API-Key: <API_KEY>` 进行常量时间（Constant-time）哈希校验，密钥持久化存储于 `/mnt/data/srvor/webui/data/api_keys.json`（权限 `0600`），通过 WebUI「API 接口」页或 `PUT /api/endpoints/keys` 修改后毫秒级热生效，无需重启任何 NPU 推理服务。
-4. **`srvor-studio` 零端口冲突与纯 CPU 宿主机协同**：
-   - 宿主机 `0.0.0.0:29105` 已由 `Qwen-Image-Edit-2511` 占用供本机内网调用；`srvor-studio` 监听本机 `127.0.0.1:29107`，经 FRP `srvor-studio-29105`（`127.0.0.1:29107 -> 公网 :29105`）对外提供服务，实现零端口冲突。
-   - 以纯 CPU `systemd` 服务形态运行（显式置空 `CUDA_VISIBLE_DEVICES=` 与 `ASCEND_RT_VISIBLE_DEVICES=`），零第三方 Go 依赖，直接复用宿主机原生 `/usr/bin/pdftoppm`、`/usr/bin/pdftotext`、`/usr/bin/ffmpeg`（`4.2.4`）、`/usr/bin/ffprobe` 与 `/usr/share/fonts/google-noto-cjk`（`Noto Sans CJK SC`）完成离线 PDF 解析、硬字幕烧录与成片渲染。
+| 维度 | 参数详情 |
+| :--- | :--- |
+| **主机与 CPU** | `localhost.localdomain` / `aarch64` · 华为 Kunpeng 920 5250（4 Socket，192 逻辑核，8 NUMA 节点） |
+| **系统与内存** | `openEuler 22.03 LTS`（内核 `5.10.0-60.139.0.166`）· `1.0 TiB` RAM（全栈稳态余量约 `190–200 GiB`） |
+| **NPU 驱动** | `8 × Ascend 910B4-1`（`64 GB HBM / 卡`），`Driver 25.2.0`（`ascendhal 7.35.23`） |
+| **通信网卡** | `enp189s0f3`: `10.69.76.4/24`（`HCCL_IF_IP`）；`enp189s0f1`: `192.168.100.4/24` |
+| **存储与红线** | **SRVOR 独占 `/mnt/data/srvor/`（3.5T NVMe）**；`/home`（96% 满）**严禁写入**；`NPU 0–3` **严禁挂载** |
 
----
-
-## 3. 服务器与网络拓扑信息
-
-### 3.1 计算节点：Atlas 800I A2 昇腾服务器
-
-| 配置项 | 实测参数 | 说明 |
-| :--- | :--- | :--- |
-| **主机名 / 架构** | `localhost.localdomain` / `aarch64` | 华为 Kunpeng 920 5250（4 Socket，192 逻辑核，8 NUMA 节点：`0-23` 至 `168-191`） |
-| **操作系统与内核** | `openEuler 22.03 LTS` | 内核 `5.10.0-60.139.0.166.oe2203.aarch64` |
-| **系统内存** | `1.0 TiB` RAM / `4.0 GiB` Swap | 全栈 4 常驻引擎运行时可用内存约 `196–200 GiB` |
-| **加速卡型号与数量** | `8 × Ascend 910B4-1`（单卡 `64 GB` HBM） | `Driver 25.2.0`（`ascendhal 7.35.23`，`Innerversion V100R001C21SPC008B208`） |
-| **宿主机网卡 IP** | `enp189s0f1`: `192.168.100.4/24`<br>`enp189s0f2`: `192.168.1.120/24`<br>`enp189s0f3`: `10.69.76.4/24` | 默认使用 `10.69.76.4` 作为容器 HCCL（Huawei Collective Communication Library，华为集合通信库）通信 IP（`HCCL_IF_IP`） |
-| **系统与数据盘** | `/` (`69G`, 25%) · `/home` (`364G`, 96%)<br>`/data` (`3.5T NVMe`, 60%) · `/mnt/data` (`3.5T NVMe`, 12%) | **SRVOR 全栈独占 `/mnt/data/srvor/`**（已用 `410G`，余量 `3.1T`）；**严禁向 `/home` 写入数据** |
-| **SSH 接入方式** | `ssh -p 29080 root@47.103.55.200` | 本地 `~/.ssh/config` 别名 `kungong-srv`（私钥 `~/.ssh/id_ed25519_kungong`） |
-
-#### NPU 0–7 硬件分配与 CPU 绑核策略
-
-| 卡号 | PCIe Bus ID | 归属服务 / 业务 | CPU 绑核 (`cpuset`) | 稳态显存占用 / 备注 |
+| 卡号 | PCIe Bus ID | 绑定服务与端口 | CPU 绑核 | 稳态显存占用 |
 | :--- | :--- | :--- | :--- | :--- |
-| `NPU 0–3` | `0000:C1/C2/81/82:00.0` | **现网生产业务**（`qwen3-32b`、`deepseek-r1-70b`、OCR 等） | — | `61.3G / 61.1G / 56.4G / 19.2G`，**严禁触碰** |
-| `NPU 4` | `0000:01:00.0` | `srvor-llm`（`Qwen3.8-27B-w8a8`） | `0-11` | `~56.9–57.8 GB / 64 GB` |
-| `NPU 5` | `0000:02:00.0` | `srvor-z-image` + 同容器 `Qwen-Image-Edit`（按需热切 `srvor-h3-image`） | `12-23` | 双常驻 `~50.1–52.9 GB / 64 GB`（余量 `~11–15 GB`） |
-| `NPU 6–7` | `0000:41:00.0` · `0000:42:00.0` | `srvor-h3-video`（`MiniMax-H3` 2P 并行） | `48-71` | 空闲 `~15.5–19.5 GB/卡`（推理峰值 `~31.1 GB/卡`） |
+| `NPU 0–3` | `0000:C1/C2/81/82:00.0` | **现网生产业务**（`qwen3-32b` / `deepseek-r1-70b` / OCR） | — | **严禁触碰** |
+| `NPU 4` | `0000:01:00.0` | `srvor-llm`（`Qwen3.8-27B-w8a8` `:29101`） | `0-11` | `~57–58 / 64 GB` |
+| `NPU 5` | `0000:02:00.0` | 常驻 `srvor-z-image`（`:29103`）+ `Qwen-Image-Edit`（`:29105`），按需切换 `srvor-h3-image`（`:29106`） | `12-23` | `~50–58 / 64 GB` |
+| `NPU 6–7` | `0000:41:00.0` · `0000:42:00.0` | `srvor-h3-video`（`MiniMax-H3` `:29102`）+ `NPU 7` 协驻 `srvor-yue2`（`YuE2-3B + SheetSage2` `:29109`） | `48-71` | `NPU6 ~18G`，`NPU7 ~29G` |
 
-### 3.2 公网 FRP 中转服务器（`frps` + `frpc`）
+### 1.3 公网 FRP 与本机端口映射总表
 
-| 项目 | 服务端 (`frps`) | 客户端 (`frpc`) |
-| :--- | :--- | :--- |
-| **节点标识** | `47.103.55.200` / `frp.liukun.com`（主机名 `iZuf6dr7cp0xgvfe9bao17Z`） | Atlas 800I A2 宿主机（`localhost.localdomain`） |
-| **硬件与系统** | `2 vCPU Intel Xeon Platinum` (`x86_64`) / `1.7 GiB` RAM + `2.0 GiB` Swap / `40G` 磁盘<br>`Debian GNU/Linux 11 (bullseye)`（内核 `5.10.0-15-amd64`） | `openEuler 22.03 LTS` (`aarch64`) |
-| **软件版本与服务** | `/usr/local/bin/frps` **`v0.67.0`**（`frps.service`，`LimitNOFILE=1048576`） | `/usr/local/bin/frpc` **`v0.72.0`**（`frpc.service`） |
-| **配置文件路径** | `/etc/frp/frps.toml` | `/etc/frp/frpc.toml` |
-| **SSH 运维接入** | `ssh sy_frp_server`（`root@frp.liukun.com:22`） | 经隧道 `ssh -p 29080 root@47.103.55.200` |
-
-- **FRP 服务端关键配置（`/etc/frp/frps.toml`）**：
-  - 隧道监听：`bindPort = 7000`、`kcpBindPort = 7000`、`auth.method = "token"`、`auth.token = "<REDACTED>"`；泛解析域名 `subDomainHost = "frp.syhsgis.com"`。
-  - HTTP/HTTPS 中转：`vhostHTTPPort = 8080`、`vhostHTTPSPort = 8443`（宿主机 `80`/`443` 由 Caddy 托管并内部转发）。
-  - 长推理防断连与自愈：`transport.tcpKeepalive = 7200`、`vhostHTTPTimeout = 3600`（防止长时大模型/视频推理 60 秒超时 504 断连）、`custom404Page = "/etc/frp/custom_404.html"`（提供自动探活平滑重连页）。
-  - 控制台面板：`webServer.addr = "0.0.0.0"`、`webServer.port = 17500`、`webServer.user = "Sy"`、`webServer.password = "<REDACTED>"`。
-- **FRP 客户端传输优化（`/etc/frp/frpc.toml`）**：
-  - `serverAddr = "47.103.55.200"`、`serverPort = 7000`、`loginFailExit = false`、`transport.tcpMux = true`、`transport.poolCount = 5`、`transport.tcpMuxKeepaliveInterval = 30`、`transport.heartbeatInterval = 20`、`transport.heartbeatTimeout = 90`。
-
-#### 公网与本地端口映射总表
-
-| 代理 / 服务名称 | 协议类型 | 宿主机监听 (`localIP:localPort`) | 公网入口 (`47.103.55.200:remotePort`) | 对应后端服务 / 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `oula-AI` | TCP | `127.0.0.1:22` | `:29080` | Atlas 800I A2 SSH 远程运维 |
-| `oula-8081` | TCP | `127.0.0.1:8081` | `:29081` | 现网 `nginx-aibigmodel` 入口 |
-| `srvor-qwen-29101` | TCP | `127.0.0.1:29101` | `:29101` | `srvor-llm`（`Qwen3.8-27B` 直连端口，无 API Key） |
-| `srvor-h3-video-29102` | TCP | `127.0.0.1:29102` | `:29102` | `srvor-h3-video`（`MiniMax-H3` 音视频直连端口，无 API Key） |
-| `srvor-h3-image-29103` | TCP | `127.0.0.1:29103` | `:29103` | `srvor-z-image`（`Z-Image-Turbo` 直连端口，保留原代理命名） |
-| `srvor-webui-29104` | TCP (压缩) | `127.0.0.1:29104` | `:29104` | **`srvor-webui` 实验台与 `/v1/*` 统一鉴权网关（推荐主入口）** |
-| `srvor-studio-29105` | TCP (压缩) | `127.0.0.1:29107` | `:29105` | **`srvor-studio` 学生设计作业 AI 全链路视频工坊公网入口** |
-| — | HTTP | `0.0.0.0:29105` | 未单独映射（经 `:29104/v1/i2i`） | `Qwen-Image-Edit-2511`（仍保留宿主机内网 `:29105`，供 `webui`/`studio` 本机调用） |
-| — | HTTP | `0.0.0.0:29106` | 未单独映射（经 `:29104/v1/image`） | `srvor-h3-image`（`MiniMax-H3-Image` 4K 按需服务） |
-| — | HTTP | `127.0.0.1:29195` | 仅本机回环 | `srvor-npu5-switchd`（NPU 5 白名单模式切换守护） |
-| — | HTTP | `127.0.0.1:29196` | 仅本机回环 | `srvor-subtitle`（纯 CPU 硬字幕烧录边车） |
-
----
-
-## 4. 核心服务与大模型推理配置
-
-### 4.1 全栈服务运行清单
-
-| 服务 / 容器名 | 运行载体与镜像 | 监听端口 | `MASTER_PORT` | 硬件绑定 | 状态 / 调度方式 | 日志文件 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `srvor-llm` | Docker `quay.io/ascend/vllm-omni:v0.28.0` | `:29101` | `29691` | `NPU 4` | 常驻 (`all-resident`) | `/mnt/data/srvor/logs/qwen38.log` |
-| `srvor-z-image` | Docker `quay.io/ascend/vllm-omni:v0.28.0` | `:29103` | `29698` | `NPU 5` | 常驻 (`dual-resident`) | `/mnt/data/srvor/logs/z_image.log` |
-| `srvor-qwen-edit` | 协驻于 `srvor-z-image`（或独立 Compose） | `:29105` | `29699` | `NPU 5` | 常驻 (`dual-resident`) | `/mnt/data/srvor/logs/qwen_edit.log` |
-| `srvor-h3-image` | Docker `quay.io/ascend/vllm-omni:v0.28.0` | `:29106` | `29698` | `NPU 5` | 按需热切 (`h3-image-4k`) | `/mnt/data/srvor/logs/h3_image.log` |
-| `srvor-h3-video` | Docker `quay.io/ascend/vllm-omni:v0.28.0` | `:29102` | `29697` | `NPU 6–7` | 常驻 (`all-resident`) | `/mnt/data/srvor/logs/h3_video.log` |
-| `srvor-webui` | Docker `srvor-webui:latest` (`FROM scratch`) | `:29104` | — | `0 NPU` | 常驻 (`unless-stopped`) | `docker logs srvor-webui` |
-| `srvor-studio` | Systemd `srvor-studio.service` (Go 1.24 静态二进制) | `127.0.0.1:29107`（FRP `:29105`） | — | 纯 CPU (`0 NPU`) | 常驻 (`active`) | `journalctl -u srvor-studio` |
-| `srvor-npu5-switchd` | Systemd `srvor-npu5-switchd.service` | `127.0.0.1:29195` | — | `0 NPU` | 常驻守护 (`active`) | `journalctl -u srvor-npu5-switchd` |
-| `srvor-subtitle` | Systemd `srvor-subtitle.service` (Python 3.13) | `127.0.0.1:29196` | — | 纯 CPU | 常驻边车 (`active`) | `journalctl -u srvor-subtitle` |
-
-### 4.2 大模型权重资产清单（`/mnt/data/srvor/weights/`）
-
-| 权重目录 | 逻辑大小 / 物理占用 | 校验信息 | 对应服务 |
+| 服务名称 | 本机监听 | 公网入口（`47.103.55.200`） | 运行载体 / 说明 |
 | :--- | :--- | :--- | :--- |
-| `Qwen3.8-27B-w8a8` | `30.39 GB` / `du 29G` | `10/10` safetensors (`25` 文件) | `srvor-llm` (`NPU 4`) |
-| `Z-Image-Turbo` | `32.90 GB` / `du 31G` | `7/7` safetensors (`33` 文件, `1163` tensors) | `srvor-z-image` (`NPU 5`) |
-| `Qwen-Image-Edit-2511` | `57.72 GB` / `du 54G` | `10/10` safetensors (`36` 文件, `2856` tensors) | `srvor-qwen-edit` (`NPU 5`) |
-| `MiniMax-H3` | `210.33 GB` / `du 196G` | `42/42` safetensors (`101` 文件, `3775` tensors) | `srvor-h3-video` (`NPU 6–7`) |
-| `MiniMax-H3-Image` | `68.65 GB` / `du 64G` | `14/14` safetensors（软链去重复用 `MiniMax-H3/FL2VA/text_encoder`） | `srvor-h3-image` (`NPU 5` 按需) |
-| `Minimax-h3-Turbo` | `2.77 GB` / `du 2.6G` | `minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors`（4 步）<br>`minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors`（8 步） | `srvor-h3-video` 热挂载 LoRA |
+| `srvor-webui` | `0.0.0.0:29104` | `:29104`（启用压缩） | **全站 WebUI 与 `/v1/*` 鉴权总入口** |
+| `srvor-studio` | `127.0.0.1:29107` | `:29105`（启用压缩） | 学生设计作业 AI 全链路视频工坊 |
+| `srvor-llm` | `0.0.0.0:29101` | `:29101` | `Qwen3.8-27B` 直连端口 |
+| `srvor-h3-video` | `0.0.0.0:29102` | `:29102` | `MiniMax-H3` 直连端口 |
+| `srvor-z-image` | `0.0.0.0:29103` | `:29103` | `Z-Image-Turbo` 直连端口 |
+| `srvor-qwen-edit` | `0.0.0.0:29105` | 经 `:29104/v1/i2i` | `Qwen-Image-Edit-2511`（与 `z-image` 同容器） |
+| `srvor-h3-image` | `0.0.0.0:29106` | 经 `:29104/v1/image` | `MiniMax-H3-Image` 4K（默认 `standby`） |
+| `srvor-yue2` | `127.0.0.1:29109` | 经 `:29104/v1/music` | `YuE2-3B + SheetSage2` |
+| `srvor-voiceclone` | `127.0.0.1:29110` | 经 `:29104/api/{voiceclone,music/voices}` | 纯 CPU 声纹学习与克隆服务 |
+| `srvor-npu5-switchd` | `127.0.0.1:29195` | 仅回环 | NPU 5 模式热切守护进程 |
+| `srvor-subtitle` | `127.0.0.1:29196` | 仅回环 | 纯 CPU Whisper / ONNX 白模 / FFmpeg MTV 边车 |
 
-### 4.3 Ascend 容器通用环境变量与推理参数调优
-
-- **容器统一安全与通信基线**（`/mnt/data/srvor/compose/docker-compose.yml`）：
-  - 容器通用配置：`--network host`、`--ipc=host`、`--security-opt label=disable`、`--restart unless-stopped`，挂载宿主机 `/usr/local/Ascend/{driver,firmware,add-ons}`、`/etc/ascend_install.info`、`/usr/local/dcmi`、`/usr/local/{sbin,bin}/npu-smi`、`/etc/hccn.conf` 为只读（`:ro`），并将 `/mnt/data/srvor/cache/<model>/{vllm,torch,ascend,triton}` 持久化映射至容器内缓存目录。
-  - 通用环境变量（`x-env-common`）：`MASTER_ADDR=127.0.0.1`、`HCCL_IF_IP=10.69.76.4`、`LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2`、`TASK_QUEUE_ENABLE=1`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`、`HCCL_OP_EXPANSION_MODE=AIV`、`HCCL_CONNECT_TIMEOUT=7200`、`HCCL_BUFFSIZE=512`、`OMP_NUM_THREADS=1`、`OMP_PROC_BIND=false`、`VLLM_WORKER_MULTIPROC_METHOD=spawn`、`TZ=Asia/Shanghai`。
-
-- **各引擎关键启动与补丁配置**：
-  1. **`srvor-llm`（`Qwen3.8-27B-w8a8`）**：启用 `--quantization ascend`、`--gpu-memory-utilization 0.88`、`--max-model-len 32768`、`--max-num-batched-tokens 8192`、`--max-num-seqs 24`、`--reasoning-parser qwen3`、`--enable-auto-tool-choice --tool-call-parser qwen3_coder`、`--async-scheduling`、MTP（Multi-Token Prediction，多词元预测）投机解码（`{"method":"mtp","num_speculative_tokens":2}`）、`FULL_DECODE_ONLY` 图捕获（sizes `[3,6,12,24,48,72]`）以及 `--mm-encoder-tp-mode data` 多模态支持。
-  2. **`srvor-z-image`（`Z-Image-Turbo`）**：单卡常驻零 Offload，设置 `--default-sampling-params '{"0":{"num_inference_steps":9,"guidance_scale":0.0}}'`、`--init-timeout 1800`、`--stage-init-timeout 1800`。
-  3. **`srvor-qwen-edit`（`Qwen-Image-Edit-2511`）**：启用 `--enable-layerwise-offload` 以与 `Z-Image-Turbo` 共享 `NPU 5` `64 GB` HBM。
-  4. **`srvor-h3-image`（`MiniMax-H3-Image` 4K）**：挂载补丁目录 `/mnt/data/srvor/patches/vllm-omni-h3-image/vllm_omni:/vllm-workspace/vllm-omni/vllm_omni:ro`；1P 模式下使用 `--enable-distributed-layerwise-offload --dlo-no-use-allgather`。
-  5. **`srvor-h3-video`（`MiniMax-H3` 2P）**：容器启动时幂等应用 `/mnt/data/srvor/patches/Minimax-H3-Optimization/` 下两份补丁（`vllm-omni-h3-optimization-full-v0.28.0.patch` 已修复 `enable_cache_for_minimax_h3` 双 DiT 刷新漏掉 `transformers_ref` 的 Bug 与 `vllm-omni-h3-res-multistep-v0.28.0.patch`）；启用 `--num-gpus 2 --usp 2 --ring 1 --text-encoder-tp-size 2`（USP，Unified Sequence Parallel，统一序列并行）、`--quantization int8`、分布式逐层卸载（DLO）、VAE（Variational Autoencoder，变分自编码器）Tile 并行（`--vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 2`）、防液化平衡版稀疏注意力（`--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"sparsity":0.55,"start_step":5,"end_step":2}}}'`）与保守 `Cache-DiT` 缓存（`--cache-backend cache_dit --cache-config '{"Fn_compute_blocks":2,"Bn_compute_blocks":1,"max_warmup_steps":6,"residual_diff_threshold":0.10,"max_continuous_cached_steps":1}'`），设置 `VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800`、`VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=1800`。
-  6. **Compose 6 种部署 Profile（含 4 卡兜底）**：`all-resident`（默认 `1+1+2` 常驻）、`qwen-edit`、`h3-image-4k`、`video-4p`（4 卡视频）、`image-4p`（4 卡 4K 图像，端口 `29103`）、`llm-4p`（4 卡 `TP=4`、`max-model-len 131072`、`HCCL_BUFFSIZE=1024`）。
+- **FRP 长连接与抗断配置**：`frps v0.67.0`（`vhostHTTPTimeout=3600`、`tcpKeepalive=7200`）；`frpc v0.72.0`（`tcpMux=true`、`poolCount=5`、`heartbeatInterval=20`）。
+- **容器安全、并发锁与「永不超时」任务调度基线**：新增容器统一 `Privileged=false`、`CapAdd=None`、`SecurityOpt=[label=disable]`、`FROM scratch`；WebUI 使用分组串行信号量：`npu5`（并发 `1`，串联 `z_image`/`qwen_edit`/`image`）、`npu67`（并发 `1`，串联 `video`/`recast`/`mtv`）、`music`（并发 `1`）、`voiceclone`（并发 `1`）。异步任务超时配置 `WEBUI_{IMAGE,VIDEO,MUSIC,SUBTITLE}_TIMEOUT_S` 默认均为 **`0`（不设强制超时上限，HTTP 客户端仅限制 TCP 建连 `10s`，仅响应用户主动取消）**；若显式配置正数超时，也仅在获取对应硬件并发信号量后才开始计时（避免高并发排队期间误超时）。
+- **单排顶栏与实时硬件/队列遥测（`GET /api/telemetry`）**：`webui/internal/telemetry/` 实时聚合宿主机 `NPU 4–7`（功率/温度/AICore/显存）、`NPU 0–3` 现网参考功耗与核心负载、CPU/内存状态及 6 大模型并发队列快照；内置 `normalizeOmniDiffusionMetric` 修正 `vLLM-Omni` 扩散模型在单并发异步推理期间 `/metrics` 上报 `running=0, waiting>0` 的口径误报；前端顶栏（`core.js`/`styles.css`）采用桌面端单排紧凑胶囊与悬停实时详情卡。
+- **任务耗时剔除排队与阶段/总 ETA 校准**：任务引擎（`tasks/progress.go`、`manager.go`、`music_progress.go`）严格从获取到计算资源（`StartedAt`）起算耗时（排队中及排队中取消耗时恒为 `0`），并将音乐生成的顶部全曲总剩余 `ETASeconds` 与下方 `ProgressDetail`「本阶段约剩」（强制约束 `stageRem <= totalRem`）拆分展示；前端排队卡片固定显示「排队等待中」且不跳秒，运行态按 `(status, stage, serverEta)` 动态刷新倒计时上限消除跨阶段倒挂。
+- **统一 LoRA 注册中心（`GET /api/loras`）**：`webui/internal/loras/registry.go` 动态扫描校验 `/mnt/data/srvor/weights/loras/catalog.json` 与官方 Turbo 权重，统一纳管 `t2i`（6 款）、`i2i`（5 款）、`image`（4 款）、`video`（4 款）共 19 款已验证 PEFT LoRA，经前端 `mountLoraPicker` 及 `/v1/*` 网关按模型按任务透传生效。
 
 ---
 
-## 5. WebUI、API 网关与纯 CPU 硬字幕边车配置
+## 2. 按菜单功能分类的技术文档（WebUI 10 大菜单 + 独立工坊）
 
-### 5.1 `srvor-webui`（Go 1.24 零 NPU 控制面）
+### 菜单 1：多模态对话（`/chat`）
+- **定位与入口**：WebUI 首页菜单 `/chat`（对应前端 `chat.js`、后端 `webui/internal/proxy/chat.go`、`chat_media.go`）。
+- **核心模型**：`srvor-llm`（`Qwen3.8-27B-w8a8`，常驻 `NPU 4`，`:29101`）。
+  - 启动参数：`--quantization ascend --gpu-memory-utilization 0.88 --max-model-len 32768 --max-num-batched-tokens 8192 --max-num-seqs 24`，启用 `--reasoning-parser qwen3` 思考链解析、`--enable-auto-tool-choice --tool-call-parser qwen3_coder`、MTP 2 词元投机解码、`FULL_DECODE_ONLY` 图捕获（sizes `[3,6,12,24,48,72]`）与 `--mm-encoder-tp-mode data` 27 层 ViT 图像编码。
+- **前端与文档/音视频理解技术**：
+  - 集成离线 `pdfjs-dist@4.10.38`，支持 PDF 双通道解析（文字抽取 + 页面图像渲染 + 页码筛选 + CAD 审图识别）。
+  - 支持前端多格式文档/压缩包解析（`chat-attachments.js`、`office-word.js`、`office-sheet.js`、`office-ppt.js`、`text-zip-reader.js`、`doc-utils.js`）：支持 `.docx`（图文混合/纯文本）、Excel 工作表（多表勾选与行范围裁剪转 Markdown）、PPT、纯文本及 ZIP 压缩包本地结构化提取。
+  - 支持直接上传视频/音频文件（`media-reader.js`）：经 `POST /api/chat/parse-media` 转发至 `srvor-subtitle` `/v1/media/understand`（纯 CPU 抽帧 + `faster-whisper small` 音轨转写 + `ffmpeg` 媒体分析），形成图文音结构化上下文交由 `Qwen3.8` 深度推理。
+  - 思考链实时可视化与 SSE 零缓冲流式响应。
+- **核心接口**：`POST /api/chat/completions`、`POST /api/chat/parse-media`；网关鉴权路由：`POST /v1/llm/chat/completions`、`GET /v1/llm/models`。
 
-WebUI 静态编译后打包至 `FROM scratch` 镜像，监听 `0.0.0.0:29104`，提供 7 个独立页面路由：`/chat`（多模态对话与离线 PDF 读取）、`/t2i`（极速文生图）、`/i2i`（图生图编辑）、`/image`（按需 4K 文生/多图编辑）、`/video`（音视频生成与硬字幕）、`/gallery`（作品画廊持久化归档）及 `/api-docs`（3 个能力 Tab 分组并支持 `?tab=` URL 记忆）。
+### 菜单 2：文生图（`/t2i`）
+- **定位与入口**：极速原生中文文生图页面 `/t2i`（`t2i.js`、`webui/internal/proxy/t2i.go`）。
+- **核心模型**：`Z-Image-Turbo`（`srvor-z-image`，常驻 `NPU 5`，`:29103`，`32.90 GB` 权重）。
+  - 单卡 `BF16` 零 Offload 常驻运行；网关自动注入 `--default-sampling-params '{"0":{"num_inference_steps":9,"guidance_scale":0.0}}'`，防止外部客户端省略步数引发 50 步慢退化。
+  - 集成 `Qwen3.8` 提示词自动扩写与 6 款已验证 PEFT LoRA 选配（`Detail Slider`、`Light Slider`、`PhotoBOX 镜头视角控制`、`Cinematic Film Still`、`Realism`、`Classic Painting`）。
+  - 原生直出 `1024×1024` 中英文提示词秒级出图（公网实测 `~1.2–4.4s`），与 `Qwen-Image-Edit` / `MiniMax-H3-Image` 共享 WebUI `npu5` 串行信号量防止并发 OOM。
+- **核心接口**：`POST /api/t2i/tasks`（异步任务入队、画廊自动归档）；网关：`POST /v1/t2i/images/generations`、`GET /v1/t2i/models`。
 
-#### WebUI 运行时环境变量配置（`/mnt/data/srvor/webui/.env` 与 `start_webui.sh`）
+### 菜单 3：图生图（`/i2i`）
+- **定位与入口**：图像语义编辑页面 `/i2i`（`i2i.js`、`webui/internal/proxy/i2i.go`）。
+- **核心模型**：`Qwen-Image-Edit-2511`（`srvor-qwen-edit`，与 `Z-Image-Turbo` 同容器协驻 `NPU 5` `:29105`，`57.72 GB` 权重）。
+  - 因非特权容器模式下 Ascend Driver 禁止多容器共享同一 `/dev/davinci5`，通过同容器双进程 + `--enable-layerwise-offload` 实现单卡双常驻。
+  - 支持 1~4 张参考图语义编辑、风格重构、局部增删与画质修缮，支持原生中文/英文指令、5 款已验证 PEFT LoRA 选配（`Multiple Angles`、`Upscale 2K`、`Blender Light Transfer`、`Material Preview`、`Extract Texture`）与 `npu5` 串行排队锁。
+- **核心接口**：`POST /api/i2i/tasks`；网关：`POST /v1/i2i/images/edits`、`GET /v1/i2i/models`。
 
-| 变量名 | 默认值 / 线上值 | 说明 |
+### 菜单 4：4K 文生图与改图（`/image`）
+- **定位与入口**：4K 超清图像创作 `/image`（`image.js`、`webui/internal/proxy/image.go`、`webui/internal/npu5/switchd.go`）。
+- **核心模型**：`MiniMax-H3-Image`（`:29106`，`68.65 GB` 权重，软链接去重复用 `MiniMax-H3/FL2VA/text_encoder`）。
+- **按需热切守护进程（`srvor-npu5-switchd`）**：
+  - 监听 `127.0.0.1:29195`，纯 Python 标准库实现、`shell=False`、基于 `/mnt/data/srvor/webui/data/switch_token`（`0600`）白名单鉴权。
+  - 默认 `dual-resident`（零占用待命 `standby`）；用户进入 `/image` 点击拉起或调 `POST /api/npu5/switch` 后，自动切换 `h3-image-4k` 模式并加载 `/mnt/data/srvor/patches/vllm-omni-h3-image/` 补丁（`--enable-distributed-layerwise-offload --dlo-no-use-allgather`）。
+  - 集成 `Qwen3.8-27B` 自动英文扩写（`POST /api/prompt/expand`）、4 款已验证 PEFT LoRA 选配（`Super-Detail 4MP`、`Reference Fidelity`、`Outpaint`、`Realmforge Fantasy Anime`）与最多 16 张参考图上传规范化（`image_normalize.go`，含 MPO/EXIF 方向修正）。
+- **核心接口**：`GET /api/npu5/status`、`POST /api/npu5/switch`、`POST /api/images/tasks`、`POST /api/prompt/expand`；网关：`POST /v1/image/images/{generations,edits}`。
+
+### 菜单 5：音视频生成（`/video`）
+- **定位与入口**：音视频同步生成工作台 `/video`（`video.js`、`webui/internal/proxy/video.go`）。
+- **核心模型**：`MiniMax-H3`（`srvor-h3-video`，`NPU 6–7` `2P` 并行，`:29102`，`210.33 GB` 权重）。
+  - **2P 分布式并行与补丁优化**：启用 `--num-gpus 2 --usp 2 --ring 1 --text-encoder-tp-size 2`、`--quantization int8`、DLO 分布式逐层卸载、VAE Tile 并行（`--vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 2`）。
+  - 启动自动幂等应用 `/mnt/data/srvor/patches/Minimax-H3-Optimization/` 三补丁（修复双 DiT `transformers_ref` 刷新 Bug、`res_multistep` 采样与无重启热切 `anti_liquify` 档位：`false`/`true`/`"max"`，平衡版采用 `RAINFUSION_ATTN sparsity=0.55` + `Cache-DiT Fn=2, Bn=1, R=0.10`）。
+  - **三种任务模式、Turbo LoRA 与风格 LoRA**：`t2va`（文生音视频）、`fl2va`（1~2 张首尾帧，支持 `FL2V 4-step Turbo LoRA`）、`ref2va`（参考图/视频主体一致生成，支持 `Ref2V 8-step Turbo LoRA`），`fps=24`、`short_edge=768`；支持选配 4 款已验证 `MiniMax-H3` PEFT LoRA（`Realism Slider`、`Locked Stabilization`、`Bullet Time`、`Video Age Slider`）。
+  - **单镜视频断点续接**：通过 `resume_video_jobs.json` 与 `videoProxy.ResumeFromFile` 支持 WebUI 重启后无损接管正在推理中的单镜上游视频任务。
+- **纯 CPU AI 对口型与硬字幕边车（`srvor-voiceclone` + `srvor-subtitle`）**：
+  - 勾选 **「👄 开启 AI 对口型」** 后，WebUI 自动先经 `srvor-voiceclone` `POST /v1/voices/separate-vocals` 剥离 16kHz 单声道纯人声，再调用 `srvor-subtitle` `POST /v1/videos/lip-sync`（`subtitle/lipsync.py`：`SCRFD-2.5G` + `Wav2Lip-GAN-96` + `GFPGAN-1.4` CPU ONNX 流水线）逐帧对齐歌手/人物唇形，随后可串联硬字幕烧录。
+  - 勾选硬字幕后调用 `POST /v1/subtitles/burn`：`ffmpeg` 提取 16kHz 单声道 WAV -> `faster-whisper small`（INT8 CPU, `SUBTITLE_CPU_THREADS=12`）带 VAD 转写 -> `Qwen3.8` 校对与中英互译（支持 `zh`/`en`/`zh,en`）-> 生成 ASS 自适应字体字幕 -> FFmpeg `4.2.4`（`libx264 -preset fast -crf 18`, 音频 `-c:a copy`）烧录，静音自动跳过保留原片。
+- **核心接口**：`POST /api/videos/tasks`；网关：`POST /v1/video/videos/sync`。
+
+### 菜单 6：白模换角（`/recast`）
+- **定位与入口**：自动化视频 3D 白模与角色替换 `/recast`（`recast.js`、`webui/internal/proxy/recast.go`、`subtitle/whitemodel.py`、`whitemodel_shader.py`）。
+- **端到端五段流水线**：
+  1. **纯 CPU 3D 哑光泥塑白模生成（`POST /v1/whitemodel/generate`）**：并发执行 `Depth-Anything-V2-Small`（量化 ONNX）深度推理 + `RMBG-1.4`（量化 ONNX）主体分割，支持 `subject_clay`（主体泥塑白模保留原始场景光影与背景）、`full_clay`（全画面 3D 白模）与 `passthrough` 直换模式，输出 24fps H.264 驱动视频与白模首帧 PNG。
+  2. **Qwen3.8-27B 多模态换角提示词合成**：联合分析原视频关键帧、白模结构图与目标角色图生成精准动作/光照描述。
+  3. **Qwen-Image-Edit-2511 首帧定妆（NPU 5 `npu5` 锁）**：将新角色形象严丝合缝贴合至白模首帧姿体。
+  4. **MiniMax-H3 `Ref2VA` + `Ref2V 8-step Turbo`（NPU 6–7 `npu67` 锁）**：以白模作为运动结构约束参考视频生成目标角色连续表演。
+  5. **三联对比展示**：WebUI 任务卡同框呈现「原始视频 / 3D 白模 / 换角成片」，支持同步硬字幕烧录。
+- **核心接口**：`POST /api/recast/tasks`、`POST /v1/whitemodel/generate`。
+
+### 菜单 7：音乐创作 & AI MTV 导演工坊（`/music`）
+- **定位与入口**：全栈音乐与 MTV 一站式创作台 `/music`（`music.js`、`webui/internal/proxy/music*.go`、`mtv*.go`、`webui/internal/promptexpand/music_compose.go`、`music_from_image.go`、`mtv_storyboard.go`）。
+- **核心引擎**：`srvor-yue2`（`YuE2-3B` + `YuE2-Vae` + `SheetSage2` + `MERT-v2-FullSong`），作为 `srvor-h3-video` 同容器隔离 venv 协驻进程常驻 `NPU 7`（`127.0.0.1:29109`），输出 `48 kHz` 立体声 `FLAC / WAV / MP3`。
+- **五大工作流与全流程（1~5）自定义声纹支持**：
+  1. **原创文生歌曲（`1. 原创文生歌曲`）**：集成 `Qwen3.8-27B` AI 灵感作曲助手（`POST /api/music/compose-prompt`），一键生成英文曲风标签 + 分段歌词（`[intro]`/`[verse]`/`[chorus]`/`[bridge]`/`[outro]`）；通过 `music_progress.go` 实时解析 `yue2.log` 速率实现秒级平滑 ETA 倒计时；支持勾选 **「生成完自动触发 MV（`auto_mtv`）」**，全曲出炉后自动联动生成对应 MV（含模式/比例/转场/字幕风格与可选 AI 对口型）。
+  2. **图生歌曲（`2. 🖼️ 图生歌曲`）**：支持本地上传或从作品画廊选取 1~4 张参考图，由 `Qwen3.8-27B`（`POST /api/music/compose-from-image`、`promptexpand/music_from_image.go`）多模态赏析画面意境与情绪脉络，自动谱写匹配曲风标签与分段歌词，支持预览微调或一键直出歌曲，同样支持勾选 `auto_mtv` 自动直出 MV。
+  3. **白盒 ABC 乐谱（`3. 白盒 ABC 乐谱`）**：支持 `POST /api/music/plan` 先规划可编辑 ABC 曲谱，再基于手工/AI 调整的乐谱二次渲染成品。
+  4. **参考音频翻唱（`4. 参考音频翻唱`）**：支持拖放上传 `.mp3/.wav/.flac/.m4a`，通过 `SheetSage2`（`POST /api/music/transcribe`）扒出旋律/和弦 ABC 乐谱并改写词曲翻唱。
+  5. **AI MTV 导演工坊（`5. 🎬 生成 MTV`）**：
+     - 支持选定画廊歌曲或上传本地音频，通过 `POST /api/music/mtv/extract-lyrics` 与 Whisper 提取歌词并由 `Qwen3.8` 自动按全曲时长合句规划至多 `24` 段电影级分镜（支持 `T2VA` / `FL2VA + Z-Image 自动关键帧` / `Ref2VA` + Turbo LoRA），内置 `mtv_exec.go` 实时 `tqdm` 进度探测与 `.mtv_cache/` 单镜缓存；
+     - **歌唱专用 Whisper 精确对齐 & AI 对口型**：`subtitle/asr.py` `transcribe_singing` 关闭 VAD 误杀伴奏人声、保留词级时间戳；`mtv_composer.py` 在起唱前 `~1.0s` 预显歌词并随唱毕同步消失，自动跳过前奏与间奏；勾选 **「👄 AI 对口型」** 后结合 `Qwen3.8` 主唱正面近景导演提示词、Demucs 纯人声提取与 `subtitle/lipsync.py` CPU ONNX 逐帧对齐歌手唇形；
+     - **10 款艺术字字幕预设与实时视觉下拉选框**：内置 `classic`（现代净白）、`brush_ink`（水墨狂草 `Ma Shan Zheng`）、`cursive_wind`（龙藏行草 `Long Cang`）、`xiaowei_art`（站酷小薇 `ZCOOL XiaoWei`）、`neon_cyber`（赛博霓虹）、`gold_luxury`（香槟鎏金）、`cinnabar_seal`（朱砂丹印）、`aurora_dream`（极光梦幻）、`retro_amber`（复古胶片）、`minimal_float`（极简清透），宿主机 `/usr/share/fonts/custom-art/` 只读挂载至 WebUI `/art-fonts/` 与 `srvor-subtitle` 共同渲染所见即所得效果；
+     - **FFmpeg 4.2.4 真叠化合成**：支持 `crossfade`（叠化）、`fade_black`、`fade_white`、`none`，24fps 精确整帧对齐与 `48 kHz` 立体声混音。
+  - **全流程（1~5）通用自定义声纹**：音乐页底部共用「自定义演唱声音」组件，在 **1/2/3/4/5 全流程工作台**均支持三选一：**默认 AI 原声**、**选择系统已有声纹**（`/api/music/voices`）、或**直接上传声音片段文件**（后端在创作/翻唱/MTV 执行时自动调用 `resolveOrLearnVoice` 学习 192 维声纹并经 `Seed-VC` 零样本替换人声且保持原伴奏无损重混，同时通过 `/v1/progress` 轮询同步实时剩余时间展示）。
+- **核心接口**：`POST /api/music/{compose-prompt,compose-from-image,plan,transcribe,tasks}`、`GET/POST/DELETE /api/music/voices/*`、`POST /api/music/mtv/{storyboard,extract-lyrics,tasks}`；网关：`/v1/music/*`。
+
+### 菜单 8：声音克隆工坊（`/voiceclone`）
+- **定位与入口**：独立菜单 `/voiceclone`（`voiceclone.js`、`webui/internal/proxy/voiceclone_exec.go`、`webui/internal/voiceclone/client.go`）。
+- **底层微服务（`srvor-voiceclone` `127.0.0.1:29110`）**：
+  - 纯 CPU（32 线程，不占用 NPU 显存）运行于 `/mnt/data/srvor/venvs/voiceclone/`，整合 `HTDemucs`（81M 人声/伴奏分离）+ `FunASR CAMPPlus`（192 维声纹特征向量）+ `RMVPE`（基频 F0 提取与音域分类/自动半音移调）+ `OpenAI Whisper-Small` 语义编码 + `Seed-VC (44kHz F0 DiT)` + `BigVGAN v2 44kHz 128-band` 声码器；
+  - **关键性能工程优化**：在 `engine.py` `_vocode_mel_chunked` 中采用 `128` 帧重叠淡化分块声码合成、`batch=8` 批处理（再提速约 `2.2×`），并局部关闭 `aarch64` 上会导致 1D 卷积 `9×` 降速的 `torch.backends.mkldnn`（32 帧耗时由 `42.25s` 降至 `4.69s`，内存峰值由 `50 GB` 降至 `~3.5 GB`）；
+  - **实时进度与冷启动预热**：服务端新增 `GET /v1/progress` 接口，覆盖首次启动 `_load_locked()` 模型冷加载预热（约 `60–75s`），并按文本字数/音频时长生成初始预估；在 Seed-VC DiT 扩散与 BigVGAN 批次重建期间（真机权重校准 `0.50 / 0.50`）依实测速率动态重算 `eta_seconds` 与分块细节；WebUI 后端通过 `startVoiceCloneProgressPoller` 每 `2s` 同步状态，前端任务卡片实时展示 **「预计剩余」** 1 秒平滑倒计时与分块详情；
+  - **断连与取消秒级释放锁 & 临时目录保护**：服务端新增 `POST /v1/cancel`、FastAPI 客户端断连监听协程 `_run_cancellable` 与引擎 `_check_cancel()` 检查点（Demucs / DiT / BigVGAN 批次级），取消任务后数秒内安全中止推理并释放 `self._lock`；`convert_song` 全流程（特征提取、DiT 扩散、BigVGAN 重建写盘与混音导出）严格处于 `with self._lock, tempfile.TemporaryDirectory(...)` 作用域内并由 `test_convert_song_keeps_tempdir_and_lock_until_write` 做防回归验证。
+  - **纯人声分离接口与严格上传格式校验**：新增 `POST /v1/voices/separate-vocals`（`HTDemucs` 纯人声伴奏剥离，支持音频与 `.mp4/.mov/.mkv/.avi/.m4v` 视频输入，输出 `16kHz` 单声道 WAV 供 AI 对口型使用）；`server.py` `_save_upload` 按接口实际白名单精确区分纯音频（`mp3/wav/flac/m4a/ogg/aac/webm`）与音视频（含 `mp4/mov/mkv/avi/m4v`）格式报错说明。
+- **工坊双模式工作流**：
+  1. **输入源可选（大标签切换，默认首屏直达文字朗读）**：
+     - **🗣️ 输入文字自然朗读（生成音频）**：默认展开自然语言文字输入框（支持中英混读标点停顿、实时字数与预计时长统计 `#vc-text-stats`、一键清空与 4 组口播示例），调用 `edge-tts`（`auto` 按目标声纹中位 F0 `175 Hz` 阈值自动匹配男/女中英文 Neural 韵律，或手动指定 `Yunxi`/`Yunjian`/`Xiaoxiao`/`Xiaoyi`/`Andrew`/`Aria` 及语速 `-25%`~`+25%`）再经 `Seed-VC` 克隆为目标声纹输出 `48 kHz` 高保真 `FLAC / WAV / MP3` 音频（纯 CPU 热态下约 `60s` / 200 字文本 `12` 步扩散约耗时 `16 分钟`，长段落口播推荐将扩散步数设为 `8–10` 步以显著提速）。
+     - **🎵 原始声音 / 歌曲换声**：上传本地 `.mp3/.wav/.flac/.m4a/.ogg` 或从系统歌曲库选择，可选「保留背景伴奏/BGM」（音乐换声保留伴奏；干声说话取消勾选跳过 `Demucs` 提速）。
+  2. **目标声纹可选**：支持选择系统声纹库（`GET /api/music/voices`，支持试听样本与删除）或即时上传参考声音片段（支持上传后本地 `<audio>` 即时试听，并自动学习可选保存入库）。
+- **核心接口**：`POST /api/voiceclone/tasks`、`GET /v1/progress`、`POST /v1/cancel`、`POST /v1/voices/{learn,convert,tts-clone,separate-vocals}`、`GET/DELETE /v1/voices/*`。
+
+### 菜单 9：作品画廊（`/gallery`）与免登录展映分享
+- **定位与入口**：统一持久化媒体资产归档 `/gallery`（`gallery.js`、`webui/internal/gallery/`）及免登录公开展映页 `/watch/redland`（`webui/internal/share/`）。
+- **核心能力**：
+  - 统一持久化管理 `images/`、`videos/`、`music/`（包含 `YuE2` 歌曲、`Seed-VC` 克隆音频与带 MTV 歌词的视频）及旁路 `<filename>.json` 元数据（风格、歌词、ABC 乐谱、音色名、耗时、参数）。
+  - **低带宽缩略图缓存与悬停懒加载**：`webui/internal/gallery/thumb.go` 支持 `GET /outputs/*?thumb=1`（图片缩放至最长边 `480px` JPEG Q80、视频调用 `srvor-subtitle` `GET /v1/media/thumbnail` 抽帧，均落盘 `.thumbs/` 并内置单飞并发去重），列表默认加载缩略图，悬停或点击再按需拉取原片播放。
+  - 支持 `/outputs/*` `HTTP Range 206` 分片流畅播放与下载（`?download=1`）。
+  - 支持单条/批量删除（同步清理磁盘文件与元数据）、打包压缩批量下载（`POST /api/gallery/batch-download`）以及独立免登录展映白名单分发（`GET /watch/redland/*`）。
+- **核心接口**：`GET/DELETE /api/gallery/*`、`POST /api/gallery/batch-{delete,download}`、`GET /outputs/*`（支持 `?thumb=1` / `?download=1`）、`GET /watch/redland/*`。
+
+### 菜单 10：API 接口与热改密钥（`/api-docs`）
+- **定位与入口**：OpenAI 兼容接口文档与 API Key 热控制台 `/api-docs`（`api-docs.js`、`webui/internal/endpoints/`、`webui/internal/keys/`、`webui/internal/gateway/`）。
+- **6 大模型统一鉴权网关（`/v1/*`）**：
+  - 底层 `vLLM` / `vLLM-Omni` 端口未开启 `--api-key`；公网与第三方 SDK 统一通过 `:29104/v1/*` 接入，支持 `Authorization: Bearer <API_KEY>` 或 `X-API-Key: <API_KEY>` 常量时间校验。
+  - `/api/endpoints` 同步聚合 `loras` 注册中心目录；`/v1/{t2i,i2i,image,video}/*` 网关支持自动校验与透传已启用的 `lora_id` 与 `lora_scale`。
+  - 密钥存储于 `/mnt/data/srvor/webui/data/api_keys.json`（`0600`），通过界面或 `PUT /api/endpoints/keys` 修改后**毫秒级热生效**、旧 Key 立即返回 401，全程不重启 NPU 服务。
+
+| 网关前缀 | 绑定后端 | 主要支持端点 |
 | :--- | :--- | :--- |
-| `WEBUI_LISTEN_ADDR` | `0.0.0.0:29104` | Web 服务监听地址与端口 |
-| `WEBUI_ACCESS_KEY` / `WEBUI_SESSION_SECRET` | `<REDACTED>` | 登录口令（`>=8` 位）与签名密钥，宿主机 `.env` 权限 `0600` |
-| `WEBUI_COOKIE_SECURE` | `false` | HTTP/FRP 穿透场景关闭 Secure Cookie 标记 |
-| `SRVOR_LLM_URL` / `SRVOR_VIDEO_URL` | `http://127.0.0.1:29101` / `:29102` | `Qwen3.8-27B` 与 `MiniMax-H3` 后端地址 |
-| `SRVOR_Z_IMAGE_URL` / `SRVOR_QWEN_EDIT_URL` / `SRVOR_IMAGE_URL` | `http://127.0.0.1:29103` / `:29105` / `:29106` | NPU 5 常驻文生图、图生图与按需 4K 服务地址（`start_webui.sh` `-e` 显式覆写） |
-| `SRVOR_SUBTITLE_URL` / `SRVOR_SWITCHD_URL` | `http://127.0.0.1:29196` / `127.0.0.1:29195` | 硬字幕边车与 NPU 5 切换守护服务地址 |
-| `SRVOR_SWITCH_TOKEN_PATH` | `/app/data/switch_token` | 宿主机映射自 `/mnt/data/srvor/webui/data/switch_token` |
-| `WEBUI_OUTPUTS_DIR` / `WEBUI_DATA_DIR` / `WEBUI_LOGS_DIR` | `/app/outputs` · `/app/data` · `/app/logs` | 分别挂载宿主机 `/mnt/data/srvor/{outputs,webui/data,logs(:ro)}` |
-| `SRVOR_TURBO_FL2V_PATH` / `SRVOR_TURBO_REF2V_PATH` | `/mnt/data/srvor/weights/Minimax-h3-Turbo/*.safetensors` | 首尾帧（4 步）与参考视频（8 步）Turbo LoRA 默认路径 |
-| `WEBUI_STATUS_TIMEOUT_MS` / `WEBUI_SUBTITLE_TIMEOUT_S` | `2000` (ms) / `300` (s) | 健康探测超时与字幕烧录超时 |
-| `WEBUI_IMAGE_TIMEOUT_S` / `WEBUI_VIDEO_TIMEOUT_S` / `WEBUI_MAX_UPLOAD_MB` | `600` (s) / `1800` (s) / `64` (MB) | 图像、视频任务超时与单次请求体最大上传限制 |
+| `/v1/llm/*` | `Qwen3.8-27B` (`:29101`) | `GET /v1/llm/models`、`POST /v1/llm/chat/completions` |
+| `/v1/t2i/*` | `Z-Image-Turbo` (`:29103`) | `GET /v1/t2i/models`、`POST /v1/t2i/images/generations`（自动补齐 9 步/`0.0`） |
+| `/v1/i2i/*` | `Qwen-Image-Edit` (`:29105`) | `GET /v1/i2i/models`、`POST /v1/i2i/images/edits` |
+| `/v1/image/*` | `MiniMax-H3-Image` (`:29106`) | `GET /v1/image/models`、`POST /v1/image/images/{generations,edits}` |
+| `/v1/video/*` | `MiniMax-H3` (`:29102`) | `GET /v1/video/models`、`POST /v1/video/videos/sync` |
+| `/v1/music/*` | `YuE2-3B + SheetSage2` (`:29109`) | `GET /v1/music/models`、`POST /v1/music/{generations,plan,transcribe,audio/speech}` |
 
-#### API 网关与统一代理接口
-
-| 路由前缀 / 接口 | 鉴权方式 | 功能说明 |
-| :--- | :--- | :--- |
-| `/v1/llm/*` · `/v1/t2i/*` · `/v1/i2i/*` · `/v1/image/*` · `/v1/video/*` | `Authorization: Bearer <API_KEY>` 或 `X-API-Key` | 5 大模型 OpenAI 兼容鉴权反向代理；`/v1/t2i/images/generations` 自动补齐 9 步/`guidance_scale=0.0`，`/v1/image/images/generations` 支持自动英文扩写，SSE 零缓冲透传 |
-| `GET /healthz` | 无鉴权 | WebUI 进程健康探针（返回 `{"ok":true}`） |
-| `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/session` | 口令登录 / Cookie | 浏览器会话鉴权管理 |
-| `GET /api/status` · `GET /api/npu5/status` · `POST /api/npu5/switch` | 登录态 / `X-Access-Key` / `Bearer` | 五大模型实时探测与 NPU 5 模式白名单切换（`dual-resident` / `h3-image-4k`） |
-| `GET /api/endpoints` · `PUT /api/endpoints/keys` | 登录态 / `X-Access-Key` / `Bearer` | 查询网关文档与当前密钥；热更新或随机重置 `llm/t2i/i2i/image/video/webui` 密钥 |
-| `POST /api/chat/completions` · `POST /api/prompt/expand` | 登录态 / `X-Access-Key` / `Bearer` | WebUI 对话代理与中文提示词自动英文扩写 |
-| `POST /api/{t2i,i2i,images,videos}/tasks` · `GET/DELETE /api/tasks/*` | 登录态 / `X-Access-Key` / `Bearer` | 异步任务提交、日志进度（tqdm）与 ETA 追踪、队列取消与归档删除 |
-| `GET/DELETE /api/gallery/*` · `POST /api/gallery/batch-{delete,download}` · `/outputs/*` | 登录态 / `X-Access-Key` / `Bearer` | 媒体资产检索、批量删除、打包下载与 Range 206 视频流式播放 |
-
-### 5.2 `srvor-subtitle`（纯 CPU 硬字幕边车服务）
-
-- **服务定位**：由 systemd 托管（`/etc/systemd/system/srvor-subtitle.service`），监听 `127.0.0.1:29196`；显式置空 `CUDA_VISIBLE_DEVICES=` 与 `ASCEND_RT_VISIBLE_DEVICES=`，彻底不占用任何 NPU 显存。
-- **核心流水线**：
-  1. `ffprobe` 检测音轨并由 `ffmpeg` 提取 16kHz 单声道 WAV；
-  2. `faster-whisper small`（INT8 纯 CPU 量化，模型离线落盘 `/mnt/data/srvor/subtitle/models/faster-whisper-small/`，`SUBTITLE_CPU_THREADS=12`）结合 VAD 与幻觉过滤生成词级时间戳；
-  3. 调用本地 `Qwen3.8-27B`（`SUBTITLE_LLM_URL=http://127.0.0.1:29101`）执行同音错别字校对与中英互译（异常时自动回退 ASR 原文，保障任务不中断）；
-  4. 按画面宽高自适应生成 ASS 字幕（`Noto Sans CJK SC` 字体），调用系统 `/usr/bin/ffmpeg`（`4.2.4`，`libx264 -preset fast -crf 18`，`SUBTITLE_FFMPEG_THREADS=8`，音频 `-c:a copy`）烧录硬字幕。
-- **接口与环境**：`GET /healthz`（返回设备、模型加载状态与线程数）、`POST /v1/subtitles/burn`（接收 `video`、`langs`=`zh`/`en`/`zh,en`、`prompt`，静音或无人声返回 `{"status":"no_speech"}` 并由 WebUI 保留原始视频）。
-
-### 5.3 `srvor-studio`（学生设计作业 AI 全链路视频工坊）
-
-- **四步全链路与混音/转场机制**：
-  - **四步流水线**：Step 1（PDF 分页渲染提取 + `Qwen3.8-27B` 多模态分批解析 + 局部框选裁切）、Step 2（默认 `Z-Image-Turbo` / 可选 `Qwen-Image-Edit-2511`，共享 `NPU 5` 串行信号量）、Step 3（`MiniMax-H3` 标准 21 步 / `fl2v_4step` 5 步，零重编码剥离音轨输出无声片段，`NPU 6–7` 独占串行锁与抗干扰日志进度追踪）、Step 4（离线多轨精剪与 MP4 + SRT/ASS 导出）。
-  - **9 种 FFmpeg 4.2.4 兼容转场**（禁用 `xfade`）：`none`（硬切）、`fade_black`（黑场淡入淡出）、`fade_white`（闪白过渡）、`crossfade`（叠化）、`blur_fade`（高斯模糊叠化）以及 `slide_left` / `slide_right` / `slide_up` / `slide_down`（4 向推拉滑入）。
-  - **4 种离线自动配乐风格与三路防衰减混音**：基于 `ffmpeg` 原生滤镜合成 `guofeng_bamboo`（东方雅韵·竹韵轻音）、`modern_arch`（现代建筑·极简钢琴）、`nature_park`（生态景观·自然舒缓）、`cinematic_epic`（宏大鸟瞰·电影氛围）；导出时自动对配乐、上传/录音旁白（支持 `adelay` 延迟）与片段原声执行三路 `amix` 混音，并在存在旁白时自动压低配乐音量（`×0.55`）及补回 FFmpeg 4.2.4 `amix` 衰减增益（2 路 `1.9` / 3 路 `2.7`）。
-
-#### `srvor-studio` 运行时环境变量配置（`/mnt/data/srvor/studio/.env`）
-
-| 变量名 | 默认值 / 线上值 | 说明 |
-| :--- | :--- | :--- |
-| `STUDIO_LISTEN_ADDR` | `127.0.0.1:29107` | 本机监听地址（经 FRP `:29105` 对外暴露） |
-| `STUDIO_USERNAME` | `admin` | 登录管理用户名 |
-| `STUDIO_PASSWORD` / `STUDIO_SESSION_SECRET` | `<REDACTED>` | 登录口令与 HMAC-SHA256 Cookie 签名密钥，宿主机 `.env` 权限 `0600` |
-| `STUDIO_COOKIE_SECURE` | `false` | HTTP/FRP 穿透场景关闭 Secure Cookie 标记 |
-| `STUDIO_DATA_DIR` / `STUDIO_LOGS_DIR` | `/mnt/data/srvor/studio/data` · `/mnt/data/srvor/logs` | 项目资产持久化目录与模型日志只读观测目录 |
-| `STUDIO_PDFTOPPM_BIN` / `STUDIO_PDFTOTEXT_BIN` | `/usr/bin/pdftoppm` · `/usr/bin/pdftotext` | 宿主机原生 PDF 转 PNG 与分页文本提取工具 |
-| `STUDIO_FFMPEG_BIN` / `STUDIO_FFPROBE_BIN` | `/usr/bin/ffmpeg` · `/usr/bin/ffprobe` | 宿主机原生音视频合成、转场、混音与探测工具（`4.2.4`） |
-| `STUDIO_FONT_DIR` | `/usr/share/fonts/google-noto-cjk` | 中文字体目录（`Noto Sans CJK SC`） |
-| `SRVOR_LLM_URL` / `SRVOR_Z_IMAGE_URL` / `SRVOR_QWEN_EDIT_URL` / `SRVOR_VIDEO_URL` | `http://127.0.0.1:29101` / `:29103` / `:29105` / `:29102` | 后端 4 个推理引擎本机直连地址 |
-| `SRVOR_TURBO_FL2V_PATH` | `/mnt/data/srvor/weights/Minimax-h3-Turbo/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors` | 首尾帧 4 步 Turbo LoRA 权重路径 |
-| `STUDIO_{LLM,IMAGE,VIDEO,EXPORT}_TIMEOUT_S` / `STUDIO_MAX_UPLOAD_MB` | `600` / `600` / `1800` / `900` / `256` | 各阶段超时与最大上传体积限制（默认内置兜底） |
-
-#### `srvor-studio` 核心 REST API 路由
-
-| 路由 | 鉴权方式 | 功能说明 |
-| :--- | :--- | :--- |
-| `GET /healthz` · `GET /api/auth/me` · `POST /api/auth/{login,logout}` | 公开 / Cookie | 服务健康探针与 HttpOnly Cookie 会话认证 |
-| `GET/POST /api/projects` · `GET/PUT/DELETE /api/projects/{id}` | 登录态 Cookie | 项目列表、创建、读取、重命名与清理删除 |
-| `POST /api/projects/{id}/pdf` · `POST /api/projects/{id}/analyze` | 登录态 Cookie | 上传解析 PDF 页面图文、提交 Qwen3.8 多模态异步解析 |
-| `PUT /api/projects/{id}/designs` · `POST .../designs/{nodeId}/{crop,upload-ref}` · `PUT .../active` | 登录态 Cookie | 编辑节点提示词、画布框选裁切、上传参考图与切换定稿资产 |
-| `POST .../designs/{nodeId}/generate-{image,video}` · `POST .../generate-{images,videos}-batch` | 登录态 Cookie | 单节点或批量提交生图（默认 `z_image`）与无声图生视频任务 |
-| `POST .../editor/{sync-from-designs,auto-bgm,upload-clip,upload-bgm,upload-voiceover,export}` · `PUT .../editor` | 登录态 Cookie | 同步视频/三轨字幕/自动配乐、上传剪辑/配乐/旁白、保存工程与导出 MP4 |
-| `GET /api/tasks` · `GET /api/tasks/{taskId}` · `POST /api/tasks/{taskId}/cancel` · `GET /media/{projectId}/{path...}` | 登录态 Cookie | 异步队列进度/ETA 查询、任务取消与项目受控媒体文件访问 |
+### 独立工坊：学生设计作业 AI 全链路视频工坊（`srvor-studio`）
+- **定位与入口**：独立 Go 1.24 零第三方依赖应用（`127.0.0.1:29107 -> FRP :29105`，`studio/`）。
+- **四步全链路技术架构**：
+  - **Step 1（PDF 解析与多模态拆解）**：调用宿主机 `/usr/bin/pdftoppm` 与 `/usr/bin/pdftotext` 分页提取图文，由 `Qwen3.8-27B` 分批解析（≤8 页/批，自动关闭思考模式保结构化 JSON），支持局部框选裁切与节点编辑。
+  - **Step 2（双引擎节点生图）**：默认 `Z-Image-Turbo`（9 步极速）或按节点切换 `Qwen-Image-Edit-2511`，内置 `NPU 5` 串行锁。
+  - **Step 3（无声图生视频与抗干扰观测）**：对接 `MiniMax-H3`（21 步或 `fl2v_4step`），导出前零重编码剥离音轨，具备日志偏移防回跳、`expectedTqdmTotal` 过滤与排队 ETA 预估。
+  - **Step 4（离线多轨精剪与防衰减混音导出）**：内置 16:9 预览舞台、**9 种 FFmpeg 4.2.4 兼容转场**（`none`/`fade_black`/`fade_white`/`crossfade`/`blur_fade`/`slide_{left,right,up,down}`，禁用 `xfade`）、**4 种离线合成配乐**（`guofeng_bamboo`/`modern_arch`/`nature_park`/`cinematic_epic`）、三轨防重叠字幕、三路 `amix` 防衰减混音（2 路 `1.9` / 3 路 `2.7` + 旁白闪避 `×0.55`）及 `1280×720@24fps` MP4 + SRT/ASS 导出。
+- **核心接口**：`GET/POST/DELETE /api/projects/*`、`POST .../pdf`、`POST .../analyze`、`POST .../generate-{image,video}`、`POST .../editor/{sync-from-designs,auto-bgm,upload-clip,upload-bgm,upload-voiceover,export}`。
 
 ---
 
-## 6. 目录结构与运维手册
+## 3. 模型权重盘点、源码结构与运维手册
 
-### 6.1 仓库与服务端目录映射
+### 3.1 权重资产与运行时目录（`/mnt/data/srvor/`）
 
-- **本地代码库（`/Users/gemini/Projects/Own/KUNGONG/`）**：
-  - `webui/`：Go 1.24 后端源码（`cmd/server`、`internal/{auth,config,endpoints,gallery,gateway,keys,npu5,promptexpand,proxy,status,subtitle,tasks,web}`）、前端静态资源与离线 `pdfjs-dist@4.10.38`、`Dockerfile`、`start_webui.sh`。
-  - `studio/`：Go 1.24 零第三方依赖独立工坊源码（`cmd/studio`、`internal/{ai,auth,config,editor,pdf,server,storage,tasks,web}`）、纯 CPU 部署单元与脚本（`deploy/{srvor-studio.service,start_studio.sh}`）。
-  - `subtitle/`：FastAPI 纯 CPU 硬字幕边车源码（`server.py`、`asr.py`、`postprocess.py`、`renderer.py`、`test_subtitle.py`、`srvor-subtitle.service`、`start_subtitle.sh`）。
-  - `Records/`：部署终验看板（`deploy_progress.md`）与跨会话状态存档（`work_status.md`）。
-- **远端宿主机运行根目录（`/mnt/data/srvor/`）**：
-  - `compose/docker-compose.yml`（6 Profiles 编排）、`scripts/`（`start_*.sh`、`switch_mode.sh`、`npu5_switchd.py`）、`patches/`（`Minimax-H3-Optimization` 与 `vllm-omni-h3-image`）、`weights/`（6 组权重）、`cache/`、`webui/`、`.env`、`data/{api_keys.json,switch_token}`、`studio/{srvor-studio,.env,data/,logs/}`、`subtitle/`、`outputs/{images,videos}`、`logs/`、`backups/`。
+| 模块 / 服务 | 权重 / 模型目录 | 物理体量与校验 | 运行脚本 / 服务单元 |
+| :--- | :--- | :--- | :--- |
+| `Qwen3.8-27B-w8a8` | `/mnt/data/srvor/weights/Qwen3.8-27B-w8a8` | `30.39 GB` (`10/10` safetensors) | `docker-compose.yml` (`srvor-llm`) |
+| `Z-Image-Turbo` | `/mnt/data/srvor/weights/Z-Image-Turbo` | `32.90 GB` (`7/7` st, `1163` tensors) | `docker-compose.yml` (`srvor-z-image`) |
+| `Qwen-Image-Edit-2511` | `/mnt/data/srvor/weights/Qwen-Image-Edit-2511` | `57.72 GB` (`10/10` st, `2856` tensors) | `srvor-z-image` 协驻 |
+| `MiniMax-H3-Image` | `/mnt/data/srvor/weights/MiniMax-H3-Image` | `68.65 GB` (`14/14` st，去重软链) | `srvor-h3-image`（按需） |
+| `MiniMax-H3` & `Turbo` | `/mnt/data/srvor/weights/MiniMax-H3` + `Minimax-h3-Turbo` | `210.33 GB` (`42/42` st) + `2.77 GB` (`2/2` LoRA) | `docker-compose.yml` (`srvor-h3-video`) |
+| `YuE2-3B` & `SheetSage2` | `/mnt/data/srvor/weights/{YuE2-3B,YuE2-Vae,SheetSage2,MERT-v2-FullSong}` | `NPU 7` 协驻进程加载 | `music/start_yue2.sh` (`srvor-yue2`) |
+| `srvor-subtitle` | `/mnt/data/srvor/subtitle/models/` (`faster-whisper-small`, `Depth-Anything-V2`, `RMBG-1.4`) + `models/lipsync/` (`scrfd_2.5g.onnx` `3.2M`, `wav2lip_gan_96.onnx` `139M`, `gfpgan_1.4.onnx` `325M`, 共 `467M`) | 纯 CPU INT8 / ONNX | `/etc/systemd/system/srvor-subtitle.service` |
+| `srvor-voiceclone` | `/mnt/data/srvor/weights/voiceclone/` (`Seed-VC DiT`, `RMVPE`, `CAMPPlus`, `BigVGAN`, `HTDemucs`, `whisper-small`) | 纯 CPU 32 线程，库存 `/mnt/data/srvor/outputs/voices/` | `/etc/systemd/system/srvor-voiceclone.service` |
+| `LoRA 适配权重库` | `/mnt/data/srvor/weights/loras/`（`catalog.json` + 4 底座目录） | 19 款已验证 PEFT LoRA（`t2i:6` / `i2i:5` / `image:4` / `video:4`） | WebUI `/api/loras` 动态加载校验 |
 
-### 6.2 构建、发布与日常巡检命令
+### 3.2 本地源码仓库结构（`KUNGONG/`）
+- `webui/`：Go 1.24 后端（共 19 个包：`cmd/server`、`internal/{auth,config,endpoints,gallery,gateway,keys,loras,npu5,promptexpand,proxy,share,status,subtitle,tasks,telemetry,voiceclone,web}`）、前端脚本（`core.js`、`chat.js`、`chat-attachments.js`、`doc-utils.js`、`media-reader.js`、`office-{word,sheet,ppt}.js`、`text-zip-reader.js`、`t2i.js`、`i2i.js`、`image.js`、`video.js`、`recast.js`、`music.js`、`voiceclone.js`、`gallery.js`、`api-docs.js`）、离线 `pdfjs-dist@4.10.38`、`Dockerfile`、`start_webui.sh`。
+- `studio/`：独立工坊 Go 1.24 源码与部署脚本（`deploy/{srvor-studio.service,start_studio.sh}`）。
+- `music/`：`YuE2-3B + SheetSage2` FastAPI 推理引擎（`engine.py`、`server.py`、`test_music.py`、`start_yue2.sh`）。
+- `subtitle/`：纯 CPU Whisper 字幕、3D 白模、AI 对口型与 MTV 合成引擎（`server.py`、`asr.py`、`lipsync.py`、`postprocess.py`、`renderer.py`、`mtv_composer.py`、`whitemodel.py`、`whitemodel_shader.py`、`media_analyzer.py`、`test_subtitle.py`、`test_whitemodel.py`）。
+- `voiceclone/`：纯 CPU 声纹学习、TTS 克隆与歌声转换微服务（`engine.py`、`profiles.py`、`server.py`、`test_voiceclone.py`、`start_voiceclone.sh`）。
+- `Records/`：部署验收文档（`deploy_progress.md`）与跨会话状态存档（`work_status.md`）。
+
+### 3.3 构建、单测与运维常用命令
 
 ```bash
-# 1. WebUI 本地静态检查、单测与 linux/arm64 交叉编译
-cd webui && go vet ./... && go test ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o srvor-webui ./cmd/server
-# 上传产物后在 Atlas 宿主机重建非特权容器（建议先备份至 /mnt/data/srvor/backups/）
-bash /mnt/data/srvor/webui/start_webui.sh
-
-# 2. srvor-studio 本地全量校验、交叉编译与纯 CPU 服务发布
-cd studio && go vet ./... && go test -count=1 ./...
+# 1. WebUI 本地检查、单测与 linux/arm64 交叉编译
+cd webui && go vet ./... && go test -race -count=1 ./...
 for f in internal/web/static/*.js; do node --check "$f"; done
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o srvor-webui ./cmd/server
+
+# 2. Studio 工坊校验与交叉编译
+cd studio && go vet ./... && go test -count=1 ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o srvor-studio ./cmd/studio
-# 上传二进制与 deploy/{srvor-studio.service,start_studio.sh} 至 /mnt/data/srvor/studio/ 后执行：
-bash /mnt/data/srvor/studio/start_studio.sh
 
-# 3. 硬字幕边车本地单测与远端部署
-cd subtitle && python3 -m unittest test_subtitle.py
-# 在 Atlas 宿主机安装离线模型并重启 systemd 服务
-bash /mnt/data/srvor/subtitle/start_subtitle.sh
+# 3. 字幕、白模与声音克隆微服务 Python 单元测试
+python3 -m unittest subtitle/test_subtitle.py subtitle/test_whitemodel.py voiceclone/test_voiceclone.py
 
-# 4. 宿主机全栈状态检查与模式切换（仅操作白名单 srvor-* 容器）
+# 4. 宿主机日常巡检与发布（含 WebUI 无损空闲热更新守护）
+bash /mnt/data/srvor/webui/start_webui.sh
+nohup python3 /mnt/data/srvor/webui/apply_pending_update.py </dev/null >/dev/null 2>&1 &
+tail -n 20 /mnt/data/srvor/logs/webui_pending_update.log
+systemctl status frpc srvor-studio srvor-npu5-switchd srvor-subtitle srvor-voiceclone --no-pager
 bash /mnt/data/srvor/scripts/switch_mode.sh status
-# 支持模式: all-resident | video-4p | image-4p | llm-4p | stop
-systemctl status frpc srvor-studio srvor-npu5-switchd srvor-subtitle --no-pager
 npu-smi info
 ```
 
-### 6.3 运维安全红线
-
-1. **严禁写入 `/home` 分区**：宿主机 `/home` 已使用 `96%`，所有模型权重、缓存、日志、产物、虚拟环境与备份必须严格落盘 `/mnt/data/srvor/`。
-2. **严禁触碰 `NPU 0–3`**：所有新增容器与运维脚本严禁挂载 `/dev/davinci0..3` 或操作现网业务容器。
-3. **密钥权限隔离**：`/mnt/data/srvor/webui/.env`、`/mnt/data/srvor/studio/.env`、`/mnt/data/srvor/webui/data/api_keys.json` 及 `switch_token` 必须保持 `0600` 权限，严禁提交明文密钥或 FRP Token 至代码仓库。
+### 3.4 运维安全红线
+1. **严禁写入 `/home` 分区**：宿主机 `/home` 已使用 `96%`，所有模型权重、缓存、日志、产物与备份严格落盘 `/mnt/data/srvor/`。
+2. **严禁触碰 `NPU 0–3`**：所有新增容器与脚本严禁挂载 `/dev/davinci0..3` 或操作现网业务容器。
+3. **重启前确认零活跃任务（或采用 `srvor-webui.next` 无损空闲热切）**：更新 `srvor-webui` 前务必确认 `/api/tasks` 中无 `queued`/`running` 任务，以免中断正在运行的视频/音乐/声纹克隆任务；`resume_video_jobs.json` 仅支持单镜上游视频无损续接，多镜 MTV 与同步音乐任务若仍在途，须将新二进制预传为 `/mnt/data/srvor/webui/srvor-webui.next` 并由 `/mnt/data/srvor/webui/apply_pending_update.py` 守护进程待两次确认 `ACTIVE == 0` 后自动原子切换重启。
+4. **密钥与配置权限隔离**：`.env`、`api_keys.json` 及 `switch_token` 保持 `0600` 权限，严禁明文入库。

@@ -11,6 +11,10 @@ import (
 )
 
 func readMultipartFiles(r *http.Request, field string, maxCount int) ([]uploadedFile, error) {
+	return readMultipartFilesWithLimit(r, field, maxCount, 25<<20)
+}
+
+func readMultipartFilesWithLimit(r *http.Request, field string, maxCount int, maxFileBytes int64) ([]uploadedFile, error) {
 	if r.MultipartForm == nil {
 		return nil, nil
 	}
@@ -18,16 +22,22 @@ func readMultipartFiles(r *http.Request, field string, maxCount int) ([]uploaded
 	if len(headers) > maxCount {
 		return nil, fmt.Errorf("最多支持上传 %d 个参考文件", maxCount)
 	}
+	if maxFileBytes <= 0 {
+		maxFileBytes = 25 << 20
+	}
 	out := make([]uploadedFile, 0, len(headers))
 	for _, fh := range headers {
 		f, err := fh.Open()
 		if err != nil {
 			return nil, fmt.Errorf("读取上传文件失败: %w", err)
 		}
-		data, err := io.ReadAll(io.LimitReader(f, 25<<20))
+		data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
 		_ = f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("读取文件内容失败: %w", err)
+		}
+		if int64(len(data)) > maxFileBytes {
+			return nil, fmt.Errorf("文件 %q 超过单个文件 %d MB 大小限制", filepath.Base(fh.Filename), maxFileBytes>>20)
 		}
 		ct := fh.Header.Get("Content-Type")
 		if ct == "" || ct == "application/octet-stream" {

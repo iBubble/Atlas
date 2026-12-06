@@ -47,8 +47,11 @@ var pages = []PageSpec{
 	{ID: "i2i", Path: "/i2i", Title: "图生图", Sub: "Qwen-Image-Edit-2511 · :29105", Script: "/i2i.js"},
 	{ID: "image", Path: "/image", Title: "4K 文生图与改图", Sub: "MiniMax-H3-Image · 按需加载", Script: "/image.js"},
 	{ID: "video", Path: "/video", Title: "音视频生成", Sub: "MiniMax-H3 · :29102", Script: "/video.js"},
+	{ID: "recast", Path: "/recast", Title: "白模换角", Sub: "自动白模 · 角色替换", Script: "/recast.js"},
+	{ID: "music", Path: "/music", Title: "音乐创作", Sub: "YuE2-3B · :29109", Script: "/music.js"},
+	{ID: "voiceclone", Path: "/voiceclone", Title: "声音克隆", Sub: "Seed-VC · 声纹合成", Script: "/voiceclone.js"},
 	{ID: "gallery", Path: "/gallery", Title: "作品画廊", Sub: "统一持久化归档", Script: "/gallery.js"},
-	{ID: "api", Path: "/api-docs", Title: "API 接口", Sub: "5 大模型与热改 Key", Script: "/api-docs.js"},
+	{ID: "api", Path: "/api-docs", Title: "API 接口", Sub: "6 大模型与热改 Key", Script: "/api-docs.js"},
 }
 
 // NewHandler serves independent multi-page routes and embedded static assets with strict security headers.

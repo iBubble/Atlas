@@ -1,5 +1,5 @@
 (() => {
-  const { $, esc, toast, formatDuration, apiFetch, openLightbox, triggerNpu5Switch, refreshNpu5Status, refreshStatus, state } = window.SRVOR;
+  const { $, esc, toast, formatDuration, apiFetch, openLightbox, triggerNpu5Switch, refreshNpu5Status, refreshStatus, mountLoraPicker, formatLoraChip, state } = window.SRVOR;
   const SIZE_PRESETS = [
     ["1024x1024", "1K 方形 (1024×1024 · 1:1)"],
     ["1344x768", "1K 横屏 (1344×768 · 16:9)"],
@@ -21,6 +21,7 @@
   let lastSyncAt = 0;
   let origPromptBackup = "";
   let lastPreviewExpanded = "";
+  let loraPicker = null;
   const cardSigs = new Map();
   let pendingAutoLoad4K = new URLSearchParams(window.location.search).get("auto_load_4k") === "1";
   if (pendingAutoLoad4K) {
@@ -59,9 +60,10 @@
           </div>
           <div>
             <label>多图参考编辑（可选，最多 16 张）</label>
-            <input id="img-refs" type="file" accept="image/png,image/jpeg,image/webp" multiple />
+            <input id="img-refs" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple />
             <div id="img-ref-thumbs" class="thumb-list" style="margin-top:8px"></div>
           </div>
+          <div id="img-lora-mount"></div>
           <button type="submit" class="btn btn-primary btn-full" id="img-submit-btn">提交图像生成任务</button>
         </form>
         <div class="card stack scroll-y">
@@ -85,6 +87,12 @@
       if (origPromptBackup) $("#img-prompt").value = origPromptBackup;
       lastPreviewExpanded = "";
       $("#img-restore-btn").classList.add("hidden");
+    });
+    loraPicker = mountLoraPicker({
+      container: "#img-lora-mount",
+      target: "image",
+      promptEl: "#img-prompt",
+      stepsEl: "#img-steps",
     });
     renderNpu5Bar();
   }
@@ -219,12 +227,128 @@
     finally { btn.disabled = false; btn.textContent = "✨ 一键扩写预览"; }
   }
 
-  function onSelectRefs(e) {
-    for (const f of Array.from(e.target.files || [])) {
-      if (refFiles.length >= 16) { toast("最多上传 16 张参考图", "err"); break; }
-      refFiles.push({ file: f, preview: URL.createObjectURL(f) });
+  function isJpegMultiFrame(bytes) {
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+    let pos = 2;
+    while (pos + 1 < bytes.length) {
+      if (bytes[pos] !== 0xff) { pos++; continue; }
+      while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+      if (pos >= bytes.length) break;
+      const marker = bytes[pos++];
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xd8) continue;
+      if (marker === 0xd9) return hasSecondJpegSOI(bytes, pos);
+      if (pos + 2 > bytes.length) break;
+      const segLen = (bytes[pos] << 8) | bytes[pos + 1];
+      if (segLen < 2 || pos + segLen > bytes.length) break;
+      if (marker === 0xe2 && segLen >= 6 &&
+          bytes[pos + 2] === 0x4d && bytes[pos + 3] === 0x50 && bytes[pos + 4] === 0x46 && bytes[pos + 5] === 0x00) {
+        return true;
+      }
+      pos += segLen;
+      if (marker === 0xda) {
+        while (pos + 1 < bytes.length) {
+          if (bytes[pos] === 0xff && bytes[pos + 1] === 0xd9) return hasSecondJpegSOI(bytes, pos + 2);
+          pos++;
+        }
+        break;
+      }
     }
+    return false;
+  }
+
+  function hasSecondJpegSOI(bytes, start) {
+    for (let i = start; i + 2 < bytes.length; i++) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) return true;
+    }
+    return false;
+  }
+
+  function isPngAnimated(bytes) {
+    if (bytes.length < 8 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return false;
+    let pos = 8;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    while (pos + 12 <= bytes.length) {
+      const len = view.getUint32(pos, false);
+      const tag = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+      if (tag === "acTL") return true;
+      if (tag === "IDAT" || tag === "IEND") return false;
+      pos += 12 + len;
+    }
+    return false;
+  }
+
+  function isWebpAnimated(bytes) {
+    if (bytes.length < 12 || String.fromCharCode(...bytes.slice(0, 4)) !== "RIFF" || String.fromCharCode(...bytes.slice(8, 12)) !== "WEBP") return false;
+    let pos = 12;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    while (pos + 8 <= bytes.length) {
+      const id = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+      const sz = view.getUint32(pos + 4, true);
+      if (id === "VP8X" && pos + 9 <= bytes.length && (bytes[pos + 8] & 0x02) !== 0) return true;
+      if (id === "ANIM" || id === "ANMF") return true;
+      pos += 8 + sz + (sz & 1);
+    }
+    return false;
+  }
+
+  async function needsStaticFlatten(file) {
+    const sliceLimit = Math.min(file.size, 32 * 1024 * 1024);
+    const bytes = new Uint8Array(await file.slice(0, sliceLimit).arrayBuffer());
+    if (bytes.length >= 6) {
+      const hdr = String.fromCharCode(...bytes.slice(0, 6));
+      if (hdr === "GIF87a" || hdr === "GIF89a") return { flatten: true, isJpeg: false };
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      return { flatten: isJpegMultiFrame(bytes), isJpeg: true };
+    }
+    if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50) {
+      return { flatten: isPngAnimated(bytes), isJpeg: false };
+    }
+    if (bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") {
+      return { flatten: isWebpAnimated(bytes), isJpeg: false };
+    }
+    return { flatten: false, isJpeg: false };
+  }
+
+  async function flattenToStaticImageFile(file) {
+    try {
+      const { flatten, isJpeg } = await needsStaticFlatten(file);
+      if (!flatten) return { file, flattened: false };
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) { bitmap.close(); return { file, flattened: false }; }
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const targetMime = isJpeg ? "image/jpeg" : "image/png";
+      let blob = await new Promise(resolve => canvas.toBlob(resolve, targetMime, 0.95));
+      let ext = isJpeg ? ".jpg" : ".png";
+      let outMime = targetMime;
+      if (blob && !isJpeg && blob.size > 16 * 1024 * 1024) {
+        const jpgBlob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
+        if (jpgBlob) { blob = jpgBlob; ext = ".jpg"; outMime = "image/jpeg"; }
+      }
+      if (!blob) return { file, flattened: false };
+      const base = (file.name || "reference").replace(/\.[^.]+$/, "");
+      return { file: new File([blob], `${base}${ext}`, { type: outMime }), flattened: true };
+    } catch (_) {
+      return { file, flattened: false };
+    }
+  }
+
+  async function onSelectRefs(e) {
+    const picked = Array.from(e.target.files || []);
     e.target.value = "";
+    let flattenedAny = false;
+    for (const f of picked) {
+      if (refFiles.length >= 16) { toast("最多上传 16 张参考图", "err"); break; }
+      const { file: readyFile, flattened } = await flattenToStaticImageFile(f);
+      if (flattened) flattenedAny = true;
+      refFiles.push({ file: readyFile, preview: URL.createObjectURL(readyFile) });
+    }
+    if (flattenedAny) toast("已自动提取参考图静态首帧（兼容 HDR/多帧图与动图）", "ok");
     renderRefThumbs();
   }
 
@@ -250,6 +374,11 @@
     fd.append("auto_expand", shouldAutoExpand ? "true" : "false");
     if ($("#img-seed").value.trim()) fd.append("seed", $("#img-seed").value.trim());
     if ($("#img-steps").value.trim()) fd.append("num_inference_steps", $("#img-steps").value.trim());
+    const loraSel = loraPicker ? loraPicker.getSelection() : { lora_id: "", lora_scale: null };
+    if (loraSel.lora_id) {
+      fd.append("lora_id", loraSel.lora_id);
+      if (Number.isFinite(loraSel.lora_scale)) fd.append("lora_scale", String(loraSel.lora_scale));
+    }
     refFiles.forEach(r => fd.append("images", r.file, r.file.name));
 
     $("#img-submit-btn").disabled = true;
@@ -297,7 +426,7 @@
   }
 
   function taskSignature(t) {
-    return [t.status, t.stage, t.stage_label, t.progress, t.step, t.total_steps, t.step_rate, t.eta_seconds, t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.expanded_prompt, t.params?.expand_note, t.result?.item?.url].join("|");
+    return [t.status, t.stage, t.stage_label, t.progress, t.step, t.total_steps, t.step_rate, t.eta_seconds, t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.lora_id, t.params?.lora_name, t.params?.lora_effect, t.params?.lora_scale, t.params?.expanded_prompt, t.params?.expand_note, t.result?.item?.url].join("|");
   }
 
   function buildTaskCardHTML(t) {
@@ -316,6 +445,8 @@
         : `<span class="task-meta-chip">步数 <strong>第 ${t.step || 0} / ${t.total_steps} 步</strong></span>`);
     }
     if (t.step_rate) chips.push(`<span class="task-meta-chip">速率 <strong>${esc(t.step_rate)}</strong></span>`);
+    const loraChip = formatLoraChip(t.params);
+    if (loraChip) chips.push(loraChip);
     const seedTag = t.params?.seed ? ` · seed ${esc(t.params.seed)}` : "";
     const expandedPrompt = t.params?.expanded_prompt || "";
     const expandNote = t.params?.expand_note || "";
@@ -323,7 +454,7 @@
     return `<div class="task-head">
         <div class="row"><span class="badge badge-${esc(t.status)}">${stLabel}</span><code>${esc(t.params?.mode || "t2i")} · ${esc(t.params?.size || "")}${seedTag}</code></div>
         <div class="task-timing">
-          <span>已耗时 <strong data-elapsed-id="${esc(t.id)}">${formatSec(elapsedSec)}</strong></span>
+          ${t.status === "queued" ? `<span>排队等待中</span>` : `<span>已耗时 <strong data-elapsed-id="${esc(t.id)}">${formatSec(elapsedSec)}</strong></span>`}
           ${isActive ? `<span class="task-eta">预计剩余 <span data-eta-id="${esc(t.id)}">${formatEtaText(t, 0)}</span></span>` : ""}
           ${isActive ? `<button type="button" class="btn btn-danger btn-sm img-cancel" data-id="${esc(t.id)}">取消任务</button>` : ""}
         </div>
@@ -413,9 +544,11 @@
     const deltaSec = Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000));
     for (const t of lastTasks) {
       if (t.status !== "queued" && t.status !== "running") continue;
-      const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
-      const elEl = document.querySelector(`[data-elapsed-id="${CSS.escape(t.id)}"]`);
-      if (elEl) elEl.textContent = formatSec(baseElapsed + deltaSec);
+      if (t.status === "running") {
+        const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
+        const elEl = document.querySelector(`[data-elapsed-id="${CSS.escape(t.id)}"]`);
+        if (elEl) elEl.textContent = formatSec(baseElapsed + deltaSec);
+      }
       const etaEl = document.querySelector(`[data-eta-id="${CSS.escape(t.id)}"]`);
       if (etaEl) etaEl.textContent = formatEtaText(t, deltaSec);
     }

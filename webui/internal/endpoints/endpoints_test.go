@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"srvor-webui/internal/auth"
 	"srvor-webui/internal/config"
 	"srvor-webui/internal/keys"
+	"srvor-webui/internal/loras"
 	"srvor-webui/internal/status"
 )
 
@@ -35,6 +38,7 @@ func TestEndpointsAndKeyHotUpdate(t *testing.T) {
 		QwenEditBaseURL: "http://127.0.0.1:29105",
 		ImageBaseURL:    "http://127.0.0.1:29106",
 		VideoBaseURL:    "http://127.0.0.1:29102",
+		MusicBaseURL:    "http://127.0.0.1:29109",
 		DataDir:         t.TempDir(),
 		TurboFL2VPath:   "/weights/fl2v.safetensors",
 		TurboRef2VPath:  "/weights/ref2v.safetensors",
@@ -49,6 +53,7 @@ func TestEndpointsAndKeyHotUpdate(t *testing.T) {
 		{ID: "qwen_edit", Name: "Qwen-Image-Edit-2511", Port: 29105, BaseURL: "http://127.0.0.1:1"},
 		{ID: "image", Name: "MiniMax-H3-Image", Port: 29106, BaseURL: "http://127.0.0.1:1", OnDemand: true},
 		{ID: "video", Name: "MiniMax-H3", Port: 29102, BaseURL: "http://127.0.0.1:1"},
+		{ID: "music", Name: "YuE2-3B", Port: 29109, BaseURL: "http://127.0.0.1:1"},
 	}, 300*time.Millisecond, status.DefaultsInfo{
 		TurboFL2VPath:  cfg.TurboFL2VPath,
 		TurboRef2VPath: cfg.TurboRef2VPath,
@@ -84,8 +89,11 @@ func TestEndpointsAndKeyHotUpdate(t *testing.T) {
 	if err := json.Unmarshal(rec200.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(got.Models) != 5 || got.Proxy.APIKey != cfg.AccessKey {
+	if len(got.Models) != 6 || got.Proxy.APIKey != cfg.AccessKey {
 		t.Fatalf("unexpected endpoints payload: count=%d %+v", len(got.Models), got)
+	}
+	if got.Models[5].ID != keys.TargetMusic || got.Models[5].GatewayBasePath != "/v1/music" || !strings.HasPrefix(got.Models[5].APIKey, "sk-srvor-mus-") {
+		t.Fatalf("unexpected music endpoint entry: %+v", got.Models[5])
 	}
 
 	// PUT custom llm key
@@ -123,5 +131,84 @@ func TestEndpointsAndKeyHotUpdate(t *testing.T) {
 	}
 	if !authenticator.VerifyToken(tok, time.Now().Add(time.Minute)) {
 		t.Fatal("existing session cookie should stay valid after webui key rotation")
+	}
+}
+
+func TestEndpointsWithAvailableLoras(t *testing.T) {
+	lorasDir := t.TempDir()
+	peftDir := filepath.Join(lorasDir, "z-image", "zit-detail-slider")
+	if err := os.MkdirAll(peftDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(peftDir, "adapter_config.json"), []byte(`{"r":16}`), 0o644)
+	_ = os.WriteFile(filepath.Join(peftDir, "adapter_model.safetensors"), []byte("W"), 0o644)
+	fl2v := filepath.Join(lorasDir, "fl2v.safetensors")
+	_ = os.WriteFile(fl2v, []byte("FL2V"), 0o644)
+	cat := map[string]any{
+		"version": 1,
+		"loras": []map[string]any{{
+			"id": "zit-detail-slider", "target": "t2i", "name": "Detail Slider",
+			"effect": "精细增减纹理", "kind": "peft", "host_path": peftDir, "enabled": true,
+		}},
+	}
+	rawCat, _ := json.Marshal(cat)
+	_ = os.WriteFile(filepath.Join(lorasDir, "catalog.json"), rawCat, 0o644)
+
+	cfg := &config.Config{
+		ListenAddr:    "0.0.0.0:29104",
+		AccessKey:     "UnitTest-Key-987654",
+		SessionSecret: "unit-test-secret",
+		DataDir:       t.TempDir(),
+		LorasDir:      lorasDir,
+		TurboFL2VPath: fl2v,
+	}
+	keyStore, err := keys.NewStore(cfg.DataDir, cfg.AccessKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(cfg, nil, keyStore)
+	handler.SetLoraRegistry(loras.NewRegistry(cfg.LorasDir, cfg.TurboFL2VPath, ""))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/endpoints", nil)
+	rec := httptest.NewRecorder()
+	handler.HandleEndpoints(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	hasProxyLoras := false
+	for _, rt := range resp.Proxy.Routes {
+		if rt.Method == http.MethodGet && rt.Path == "/api/loras" {
+			hasProxyLoras = true
+		}
+	}
+	if !hasProxyLoras {
+		t.Fatalf("expected Proxy.Routes to contain GET /api/loras, got %+v", resp.Proxy.Routes)
+	}
+	byID := make(map[string]ModelEndpoint)
+	for _, m := range resp.Models {
+		byID[m.ID] = m
+	}
+	if len(byID["t2i"].AvailableLoras) != 1 || byID["t2i"].AvailableLoras[0].ID != "zit-detail-slider" {
+		t.Fatalf("expected t2i available_loras, got %+v", byID["t2i"].AvailableLoras)
+	}
+	if len(byID["video"].AvailableLoras) != 1 || byID["video"].AvailableLoras[0].ID != "turbo4" {
+		t.Fatalf("expected video available_loras turbo4, got %+v", byID["video"].AvailableLoras)
+	}
+	for _, target := range []string{"t2i", "i2i", "image", "video"} {
+		foundRoute := false
+		wantPath := "/v1/" + target + "/loras"
+		for _, rt := range byID[target].Routes {
+			if rt.Method == http.MethodGet && rt.Path == wantPath {
+				foundRoute = true
+			}
+		}
+		if !foundRoute {
+			t.Fatalf("model %s missing route %s", target, wantPath)
+		}
 	}
 }

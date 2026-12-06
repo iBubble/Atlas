@@ -1,5 +1,5 @@
 (() => {
-  const { $, esc, toast, formatDuration, formatSec, apiFetch, openLightbox, switchTab, triggerNpu5Switch, refreshNpu5Status, refreshStatus, state } = window.SRVOR;
+  const { $, esc, toast, formatDuration, formatSec, apiFetch, openLightbox, switchTab, triggerNpu5Switch, refreshNpu5Status, refreshStatus, mountLoraPicker, formatLoraChip, state } = window.SRVOR;
   const SIZE_PRESETS = [
     ["1024x1024", "1:1 方形 (1024×1024 · 推荐)"],
     ["1280x720", "16:9 横屏 (1280×720)"],
@@ -18,6 +18,7 @@
   let lastSyncAt = 0;
   let origPromptBackup = "";
   let lastPreviewExpanded = "";
+  let loraPicker = null;
   const cardSigs = new Map();
 
   function renderPane() {
@@ -53,6 +54,7 @@
               <label>随机种子 Seed（留空每次自动随机）</label>
               <input id="t2i-seed" type="number" placeholder="留空自动生成随机正整数" />
             </div>
+            <div id="t2i-lora-mount"></div>
             <button type="submit" class="btn btn-primary btn-full" id="t2i-submit-btn">立即生成图像</button>
           </form>
           <div class="card stack scroll-y">
@@ -75,6 +77,12 @@
       if (origPromptBackup) $("#t2i-prompt").value = origPromptBackup;
       lastPreviewExpanded = "";
       $("#t2i-restore-btn").classList.add("hidden");
+    });
+    loraPicker = mountLoraPicker({
+      container: "#t2i-lora-mount",
+      target: "t2i",
+      promptEl: "#t2i-prompt",
+      stepsEl: "#t2i-steps",
     });
     renderBanner();
   }
@@ -189,6 +197,11 @@
     };
     const seedVal = $("#t2i-seed").value.trim();
     if (seedVal) body.seed = seedVal;
+    const loraSel = loraPicker ? loraPicker.getSelection() : { lora_id: "", lora_scale: null };
+    if (loraSel.lora_id) {
+      body.lora_id = loraSel.lora_id;
+      if (Number.isFinite(loraSel.lora_scale)) body.lora_scale = loraSel.lora_scale;
+    }
 
     $("#t2i-submit-btn").disabled = true;
     try {
@@ -230,7 +243,7 @@
   }
 
   function taskSignature(t) {
-    return [t.status, t.stage, t.stage_label, t.progress, t.step, t.total_steps, t.step_rate, t.eta_seconds, t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.expanded_prompt, t.params?.expand_note, t.result?.item?.url].join("|");
+    return [t.status, t.stage, t.stage_label, t.progress, t.step, t.total_steps, t.step_rate, t.eta_seconds, t.queue_position, t.elapsed_ms, t.error, t.params?.seed, t.params?.lora_id, t.params?.lora_name, t.params?.lora_effect, t.params?.lora_scale, t.params?.expanded_prompt, t.params?.expand_note, t.result?.item?.url].join("|");
   }
 
   function buildTaskCardHTML(t) {
@@ -244,13 +257,15 @@
     if (t.status === "queued" && t.queue_position > 0) chips.push(`<span class="task-meta-chip">NPU 5 排队 <strong>前方第 ${t.queue_position} 位</strong></span>`);
     if (t.total_steps > 0) chips.push(`<span class="task-meta-chip">步数 <strong>${t.step > 0 && isActive ? `第 ${t.step} / ${t.total_steps}` : `共 ${t.total_steps}`} 步</strong></span>`);
     if (t.step_rate) chips.push(`<span class="task-meta-chip">速率 <strong>${esc(t.step_rate)}</strong></span>`);
+    const loraChip = formatLoraChip(t.params);
+    if (loraChip) chips.push(loraChip);
     const seedTag = t.params?.seed ? ` · seed ${esc(t.params.seed)}` : "";
     const exactSec = t.elapsed_ms > 0 ? `${(t.elapsed_ms / 1000).toFixed(2)}s` : formatDuration(t.elapsed_ms);
 
     return `<div class="task-head">
         <div class="row"><span class="badge badge-${esc(t.status)}">${stLabel}</span><code>Z-Image-Turbo · ${esc(t.params?.size || "1024x1024")}${seedTag}</code></div>
         <div class="task-timing">
-          <span>已耗时 <strong data-t2i-elapsed="${esc(t.id)}">${t.status === "succeeded" ? exactSec : formatSec(elapsedSec)}</strong></span>
+          ${t.status === "queued" ? `<span>排队等待中</span>` : `<span>已耗时 <strong data-t2i-elapsed="${esc(t.id)}">${t.status === "succeeded" ? exactSec : formatSec(elapsedSec)}</strong></span>`}
           ${isActive ? `<span class="task-eta">预计剩余 <span data-t2i-eta="${esc(t.id)}">${formatEtaText(t, 0)}</span></span>` : ""}
           ${isActive ? `<button type="button" class="btn btn-danger btn-sm t2i-cancel" data-id="${esc(t.id)}">取消任务</button>` : ""}
         </div>
@@ -337,9 +352,11 @@
     const deltaSec = Math.max(0, Math.floor((Date.now() - lastSyncAt) / 1000));
     for (const t of lastTasks) {
       if (t.status !== "queued" && t.status !== "running") continue;
-      const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
-      const el = document.querySelector(`[data-t2i-elapsed="${CSS.escape(t.id)}"]`);
-      if (el) el.textContent = formatSec(baseElapsed + deltaSec);
+      if (t.status === "running") {
+        const baseElapsed = typeof t.elapsed_seconds === "number" ? t.elapsed_seconds : Math.floor((t.elapsed_ms || 0) / 1000);
+        const el = document.querySelector(`[data-t2i-elapsed="${CSS.escape(t.id)}"]`);
+        if (el) el.textContent = formatSec(baseElapsed + deltaSec);
+      }
       const eta = document.querySelector(`[data-t2i-eta="${CSS.escape(t.id)}"]`);
       if (eta) eta.textContent = formatEtaText(t, deltaSec);
     }
