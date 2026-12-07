@@ -209,3 +209,38 @@ func TestOmniDiffusionWaitingPromotedToRunning(t *testing.T) {
 		t.Fatalf("expected WebUI active task deduplicated against promoted metric, got conc=%+v vid=%+v", s3.Concurrency, v3)
 	}
 }
+
+
+func TestNPU67MergedMusicAndVideoMutexTelemetry(t *testing.T) {
+	musSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"busy":true,"npu7_active":true,"running_count":1,"queued_count":2}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer musSrv.Close()
+
+	host := &stubHost{tel: npu5.HostTelemetry{Available: true, NPUs: []npu5.NPUCardInfo{{ID: 6}, {ID: 7}}}}
+	tStats := &stubTasks{stats: tasks.QueueStats{
+		Groups: map[string]tasks.GroupStats{
+			"npu5":       {Group: "npu5", Limit: 1},
+			"npu67":      {Group: "npu67", Limit: 1, Running: 1, RunningKinds: []string{"music"}},
+			"voiceclone": {Group: "voiceclone", Limit: 1},
+		},
+		Tasks: []tasks.ActiveTaskSummary{{ID: "mus_1", Kind: "music", Group: "npu67", Status: tasks.StatusRunning}},
+	}}
+	col := NewCollector(host, tStats, stubCounter(0), nil, []Endpoint{{ID: "music", BaseURL: musSrv.URL}})
+	snap := col.Collect(context.Background(), true)
+
+	if snap.Concurrency.ByService["music"].Group != "npu67" || snap.Concurrency.ByService["video"].Group != "npu67" {
+		t.Fatalf("expected both video and music in npu67, got vid=%+v mus=%+v", snap.Concurrency.ByService["video"], snap.Concurrency.ByService["music"])
+	}
+	if snap.Concurrency.ByService["video"].GroupBusyBy != "音乐创作" || snap.Concurrency.ByService["video"].GroupRunning != 1 {
+		t.Fatalf("expected video GroupBusyBy=音乐创作, got %+v", snap.Concurrency.ByService["video"])
+	}
+	if snap.Concurrency.Running != 1 {
+		t.Fatalf("expected deduplicated running=1, got %d", snap.Concurrency.Running)
+	}
+}

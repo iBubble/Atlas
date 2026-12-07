@@ -29,7 +29,7 @@ for req_path in \
   fi
 done
 
-mkdir -p "${HOST_LOG_DIR}" "${CACHE_DIR}"
+mkdir -p "${HOST_LOG_DIR}" "${CACHE_DIR}" "${CACHE_DIR}/tasks"
 
 # Gracefully stop any previously running co-resident YuE2 process inside srvor-h3-video.
 docker exec "${CONTAINER_NAME}" bash -lc "
@@ -58,6 +58,8 @@ docker exec -d \
   -e SHEETSAGE2_MODEL_DIR="${SHEETSAGE_DIR}" \
   -e MERT2_MODEL_DIR="/root/.cache/yue2/MERT-v2-FullSong" \
   -e YUE2_LOG_PATH=/logs/yue2.log \
+  -e YUE2_VIDEO_URL="http://127.0.0.1:29102" \
+  -e YUE2_ASYNC_TASK_DIR="${CACHE_DIR}/tasks" \
   -e YUE2_HOST="${HOST}" \
   -e YUE2_PORT="${PORT}" \
   -e YUE2_PRELOAD=1 \

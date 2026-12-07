@@ -162,30 +162,58 @@ func buildConcurrencyView(hw HardwareView, ts tasks.QueueStats, metrics map[stri
 
 	g67 := ts.Groups["npu67"]
 	vidM := normMetrics["video"]
-	npu67Run := maxInt(g67.Running, maxInt(vidM.Running, int(gwInf["video"])))
-	npu67Queue := maxInt(g67.Queued, vidM.Waiting)
-	npu67Kinds := mergeKinds(g67.RunningKinds, g67.QueuedKinds)
-	npu67Load := PipelineLoad{
-		ID: "npu67", Label: "音视频 / MTV", Hardware: "NPU 6–7 · 2P并行",
-		Running: npu67Run, Queued: npu67Queue, Capacity: maxInt(1, g67.Limit),
-		ActiveKinds: npu67Kinds, Detail: formatTaskDetail(npu67Run, npu67Queue, npu67Kinds),
-	}
-
+	musM := normMetrics["music"]
 	gMus, gVC := ts.Groups["music"], ts.Groups["voiceclone"]
-	musRun := maxInt(gMus.Running, int(gwInf["music"]))
-	audRun := musRun + gVC.Running
-	audQueue := gMus.Queued + gVC.Queued
-	audCap := maxInt(1, gMus.Limit) + maxInt(1, gVC.Limit)
-	audKinds := mergeKinds(gMus.RunningKinds, gMus.QueuedKinds, gVC.RunningKinds, gVC.QueuedKinds)
-	audLoad := PipelineLoad{
-		ID: "audio", Label: "音乐 / 声纹克隆", Hardware: "NPU 7 & CPU",
-		Running: audRun, Queued: audQueue, Capacity: audCap,
-		ActiveKinds: audKinds, Detail: formatTaskDetail(audRun, audQueue, audKinds),
+	mergedNPU67 := gMus.Limit == 0
+
+	var npu67Run, npu67Queue int
+	var npu67Kinds []string
+	var npu67Load, audLoad PipelineLoad
+	var musRun, musQueue int
+
+	if mergedNPU67 {
+		musRun = maxInt(musM.Running, int(gwInf["music"]))
+		musQueue = musM.Waiting
+		npu67Run = maxInt(g67.Running, maxInt(maxInt(vidM.Running, int(gwInf["video"])), musRun))
+		npu67Queue = maxInt(g67.Queued, vidM.Waiting+musQueue)
+		npu67Kinds = mergeKinds(g67.RunningKinds, g67.QueuedKinds)
+		npu67Load = PipelineLoad{
+			ID: "npu67", Label: "音视频 / 音乐（互斥）", Hardware: "NPU 6–7 · 串行互斥",
+			Running: npu67Run, Queued: npu67Queue, Capacity: maxInt(1, g67.Limit),
+			ActiveKinds: npu67Kinds, Detail: formatTaskDetail(npu67Run, npu67Queue, npu67Kinds),
+		}
+		audCap := maxInt(1, gVC.Limit)
+		audKinds := mergeKinds(gVC.RunningKinds, gVC.QueuedKinds)
+		audLoad = PipelineLoad{
+			ID: "audio", Label: "声纹克隆", Hardware: "CPU 32核",
+			Running: gVC.Running, Queued: gVC.Queued, Capacity: audCap,
+			ActiveKinds: audKinds, Detail: formatTaskDetail(gVC.Running, gVC.Queued, audKinds),
+		}
+	} else {
+		npu67Run = maxInt(g67.Running, maxInt(vidM.Running, int(gwInf["video"])))
+		npu67Queue = maxInt(g67.Queued, vidM.Waiting)
+		npu67Kinds = mergeKinds(g67.RunningKinds, g67.QueuedKinds)
+		npu67Load = PipelineLoad{
+			ID: "npu67", Label: "音视频 / MTV", Hardware: "NPU 6–7 · 2P并行",
+			Running: npu67Run, Queued: npu67Queue, Capacity: maxInt(1, g67.Limit),
+			ActiveKinds: npu67Kinds, Detail: formatTaskDetail(npu67Run, npu67Queue, npu67Kinds),
+		}
+		musRun = maxInt(gMus.Running, maxInt(musM.Running, int(gwInf["music"])))
+		musQueue = maxInt(gMus.Queued, musM.Waiting)
+		audRun := musRun + gVC.Running
+		audQueue := musQueue + gVC.Queued
+		audCap := maxInt(1, gMus.Limit) + maxInt(1, gVC.Limit)
+		audKinds := mergeKinds(gMus.RunningKinds, gMus.QueuedKinds, gVC.RunningKinds, gVC.QueuedKinds)
+		audLoad = PipelineLoad{
+			ID: "audio", Label: "音乐 / 声纹克隆", Hardware: "NPU 7 & CPU",
+			Running: audRun, Queued: audQueue, Capacity: audCap,
+			ActiveKinds: audKinds, Detail: formatTaskDetail(audRun, audQueue, audKinds),
+		}
 	}
 
 	pipes := []PipelineLoad{llmLoad, npu5Load, npu67Load, audLoad}
-	totalRun := llmRun + npu5Run + npu67Run + audRun
-	totalQueue := llmQueue + npu5Queue + npu67Queue + audQueue
+	totalRun := llmRun + npu5Run + npu67Run + audLoad.Running
+	totalQueue := llmQueue + npu5Queue + npu67Queue + audLoad.Queued
 
 	occSum := 0.0
 	for _, p := range pipes {
@@ -208,7 +236,7 @@ func buildConcurrencyView(hw HardwareView, ts tasks.QueueStats, metrics map[stri
 	if activeTasks == nil {
 		activeTasks = []tasks.ActiveTaskSummary{}
 	}
-	bySvc := buildServiceQueues(activeTasks, ts, normMetrics, llmRun, llmQueue, npu5Run, npu5Queue, npu67Run, npu67Queue, musRun, gMus.Queued, gwInf)
+	bySvc := buildServiceQueues(activeTasks, ts, normMetrics, llmRun, llmQueue, npu5Run, npu5Queue, npu67Run, npu67Queue, musRun, musQueue, mergedNPU67, gwInf)
 	return ConcurrencyView{
 		Score: score, Level: level, Label: label, Running: totalRun, Queued: totalQueue,
 		Pipelines: pipes, ActiveTasks: activeTasks, ByService: bySvc,
@@ -220,6 +248,7 @@ func buildServiceQueues(
 	ts tasks.QueueStats,
 	metrics map[string]EngineMetric,
 	llmRun, llmQueue, npu5Run, npu5Queue, npu67Run, npu67Queue, musRun, musQueue int,
+	mergedNPU67 bool,
 	gwInf map[string]int64,
 ) map[string]ServiceQueueSummary {
 	bySvc := make(map[string]ServiceQueueSummary, 6)
@@ -262,7 +291,14 @@ func buildServiceQueues(
 	vidExtQueue := maxInt(0, metrics["video"].Waiting-vidQueue)
 	var vidBusy []string
 	for _, rk := range ts.Groups["npu67"].RunningKinds {
-		vidBusy = append(vidBusy, kindLabelCN(rk))
+		if mergedNPU67 && rk == "music" {
+			vidBusy = append(vidBusy, kindLabelCN(rk))
+		} else if !mergedNPU67 || rk != "music" {
+			vidBusy = append(vidBusy, kindLabelCN(rk))
+		}
+	}
+	if mergedNPU67 && len(vidBusy) == 0 && metrics["music"].Running > 0 {
+		vidBusy = append(vidBusy, "音乐创作")
 	}
 	bySvc["video"] = ServiceQueueSummary{
 		ServiceID: "video", Group: "npu67",
@@ -275,12 +311,29 @@ func buildServiceQueues(
 
 	musList, musTaskRun, musTaskQueue := filterTasksByKinds(activeTasks, "music")
 	musExtRun := maxInt(0, musRun-musTaskRun)
+	musExtQueue := maxInt(0, musQueue-musTaskQueue)
+	musGroup := "music"
+	musGroupRun, musGroupQueue := musRun, musQueue
+	var musBusy []string
+	if mergedNPU67 {
+		musGroup = "npu67"
+		musGroupRun, musGroupQueue = npu67Run, npu67Queue
+		for _, rk := range ts.Groups["npu67"].RunningKinds {
+			if rk != "music" {
+				musBusy = append(musBusy, kindLabelCN(rk))
+			}
+		}
+		if len(musBusy) == 0 && vidExtRun > 0 {
+			musBusy = append(musBusy, "音视频")
+		}
+	}
 	bySvc["music"] = ServiceQueueSummary{
-		ServiceID: "music", Group: "music",
-		Running: musTaskRun + musExtRun, Queued: musTaskQueue,
-		ExternalRunning: musExtRun,
-		GroupRunning:    musRun, GroupQueued: musQueue,
-		Tasks: musList,
+		ServiceID: "music", Group: musGroup,
+		Running: musTaskRun + musExtRun, Queued: musTaskQueue + musExtQueue,
+		ExternalRunning: musExtRun, ExternalQueued: musExtQueue,
+		GroupRunning: musGroupRun, GroupQueued: musGroupQueue,
+		GroupBusyBy: strings.Join(musBusy, "、"),
+		Tasks:       musList,
 	}
 	return bySvc
 }

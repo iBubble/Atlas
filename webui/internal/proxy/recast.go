@@ -38,6 +38,7 @@ type recastJobInput struct {
 // Qwen3.8 multimodal prompt synthesis, and MiniMax-H3 Ref2VA character replacement.
 type RecastProxy struct {
 	videoBaseURL    string
+	musicBaseURL    string
 	qwenEditBaseURL string
 	turboRef2VPath  string
 	maxBytes        int64
@@ -68,6 +69,11 @@ func (p *RecastProxy) SetPromptExpander(e *PromptExpander) { p.expander = e }
 
 // SetSubtitleClient attaches the CPU sidecar client used for clay rendering and optional subtitles.
 func (p *RecastProxy) SetSubtitleClient(c *subtitle.Client) { p.subtitles = c }
+
+// SetMusicBaseURL 绑定 YuE2 音乐服务地址，避免与外部音乐创作争抢 NPU 7。
+func (p *RecastProxy) SetMusicBaseURL(u string) {
+	p.musicBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+}
 
 // HandleSubmit handles POST /api/recast/tasks and schedules an async character replacement pipeline.
 func (p *RecastProxy) HandleSubmit(w http.ResponseWriter, r *http.Request) {

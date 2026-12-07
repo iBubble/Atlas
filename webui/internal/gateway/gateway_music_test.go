@@ -34,10 +34,33 @@ func TestMusicGatewayRoutesAndHotKeyRotation(t *testing.T) {
 			w.Header().Set("Content-Type", "audio/flac")
 			w.Header().Set("X-YuE2-Duration", "18.5")
 			_, _ = w.Write([]byte("fLaC-BINARY-STREAM"))
-		case "/v1/audio/speech":
-			w.Header().Set("Content-Type", "audio/mpeg")
-			_, _ = w.Write([]byte("ID3-MP3-STREAM"))
-		default:
+	case "/v1/audio/speech":
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3-MP3-STREAM"))
+	case "/v1/status":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"npu7_active":false,"running_count":0,"queued_count":0}`))
+	case "/v1/queue":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"queued_count":0}`))
+	case "/v1/tasks":
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"id":"music_task_1","status":"queued"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"music_task_1"}]}`))
+		}
+	case "/v1/tasks/music_task_1":
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			_, _ = w.Write([]byte(`{"deleted":true,"id":"music_task_1"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"id":"music_task_1","status":"completed"}`))
+		}
+	case "/v1/tasks/music_task_1/content":
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write([]byte("RIFF-WAV"))
+	default:
 			http.NotFound(w, r)
 		}
 	}))
@@ -130,5 +153,32 @@ func TestMusicGatewayRoutesAndHotKeyRotation(t *testing.T) {
 	gw.ServeHTTP(recNew, reqNew)
 	if recNew.Code != http.StatusOK {
 		t.Fatalf("expected new music key 200, got %d", recNew.Code)
+	}
+
+	// 验证异步音乐接口与状态/队列路径透传及只读查询不计入 Inflight
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		want   string
+	}{
+		{http.MethodGet, "/v1/music/status", "", "npu7_active"},
+		{http.MethodGet, "/v1/music/queue", "", "queued_count"},
+		{http.MethodPost, "/v1/music/tasks", `{"style":"pop","lyrics":"la"}`, "music_task_1"},
+		{http.MethodGet, "/v1/music/tasks", "", "music_task_1"},
+		{http.MethodGet, "/v1/music/tasks/music_task_1", "", "completed"},
+		{http.MethodGet, "/v1/music/tasks/music_task_1/content", "", "RIFF-WAV"},
+		{http.MethodDelete, "/v1/music/tasks/music_task_1", "", "deleted"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		req.Header.Set("Authorization", "Bearer "+newKey)
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s %s failed: code=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if gw.Inflight() != 0 {
+		t.Fatalf("expected inflight=0 after requests finish, got %d", gw.Inflight())
 	}
 }

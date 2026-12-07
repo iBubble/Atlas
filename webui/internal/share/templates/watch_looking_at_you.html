@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>《我看着你》AI MTV 全片 · 原创配乐与分镜档案馆</title>
+  <link rel="stylesheet" href="/watch/looking-at-you/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div>
+        <div class="eyebrow">AI MULTIMODAL MTV ARCHIVE · 免登录公开展映</div>
+        <h1>《我看着你》<span class="sub-line">我看着你，就活得明亮</span></h1>
+        <div class="badges">
+          <span class="badge">片长 02:35.65</span>
+          <span class="badge">24fps · 28 镜精准对位</span>
+          <span class="badge">YuE2-3B 原创词曲 + 低音提琴尾奏</span>
+          <span class="badge">1:1 &amp; 9:16 双画幅成片</span>
+        </div>
+      </div>
+      <div class="btns">
+        <a class="btn primary" id="dlMainBtn" href="/watch/looking-at-you/video_9x16.mp4?download=1" download="我看着你_MTV_9x16竖版完整版.mp4">⬇ 下载当前版本</a>
+        <a class="btn" href="/watch/looking-at-you/video_1x1.mp4?download=1" download="我看着你_MTV_1x1方形完整版.mp4">⬇ 下载 1:1 方形版</a>
+        <button class="btn" id="copyBtn" type="button">复制分享链接</button>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="stage-wrap">
+        <div class="ratio-bar">
+          <div class="ratio-tabs" id="ratioTabs">
+            <button class="btn active" type="button" data-ratio="9x16">9:16 竖版（抖音 / 汽水推荐）</button>
+            <button class="btn" type="button" data-ratio="1x1">1:1 方形原版（经典存档）</button>
+          </div>
+          <span class="muted-sm" id="ratioHint">主画面居中 + 同色霓虹/暖黄光晕延伸</span>
+        </div>
+        <div class="stage is-vertical" id="stageBox">
+          <video id="player" controls playsinline preload="metadata" poster="/watch/looking-at-you/poster.jpg">
+            <source id="videoSource" src="/watch/looking-at-you/video_9x16.mp4" type="video/mp4">
+            您的浏览器不支持 HTML5 视频播放，请点击右上方下载按钮观看。
+          </video>
+        </div>
+        <div class="bar">
+          <span class="now-txt" id="nowPlaying">当前段落：前奏 · 手机光晕落进旧教室</span>
+          <div class="btns" id="speedBox">
+            <span class="muted-sm">倍速：</span>
+            <button class="btn" type="button" data-rate="0.75">0.75x</button>
+            <button class="btn active" type="button" data-rate="1">1.0x</button>
+            <button class="btn" type="button" data-rate="1.25">1.25x</button>
+            <button class="btn" type="button" data-rate="1.5">1.5x</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <h2><span>歌曲结构与情绪直达</span><span class="muted-sm">7 乐章 · 28 镜</span></h2>
+        <div class="chaps" id="chapList"></div>
+        <div class="ending-box">
+          <h3>结尾压字 · 思源宋体 Medium</h3>
+          <p>「因为有你，我要活得好好的」</p>
+          <p>「活得漂亮，好让你看见」</p>
+          <p>「你安康喜乐，你精彩绝伦——给我看」</p>
+        </div>
+      </aside>
+    </section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>🎵 AI 原创音乐与尾声低音提琴独奏（YuE2-3B）</h2>
+        <span class="muted-sm">点击即播（与正片互斥自动暂停）· 支持 320kbps MP3 下载与完整歌词对照</span>
+      </div>
+      <div class="music-grid" id="musicGrid"></div>
+    </section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>👤 人物一致性定妆参考 &amp; 🎞 27+1 镜关键帧与脚本</h2>
+        <span class="muted-sm" id="shotCounter">正在加载分镜档案…</span>
+      </div>
+      <div class="refs-grid" id="refsGrid"></div>
+      <div class="filters" id="shotFilters">
+        <button class="btn active" type="button" data-filter="all">全部 28 镜</button>
+        <button class="btn" type="button" data-filter="realism">现实生活镜</button>
+        <button class="btn" type="button" data-filter="surreal">超现实隐喻镜</button>
+        <button class="btn" type="button" data-filter="split_phone">分屏与手机屏戏</button>
+        <button class="btn" type="button" data-filter="closeup">空镜与提琴特写</button>
+      </div>
+      <div class="shot-grid" id="shotGrid"></div>
+    </section>
+
+    <section class="section" id="tokenStatsSection">
+      <div class="sec-head">
+        <h2>📊 本服务器大模型 &amp; Gemini 4 Neon Token 用量统计</h2>
+        <span class="muted-sm" id="tokenStatsMeta">正在加载实测算力账本…</span>
+      </div>
+      <div class="kpi-grid" id="tokenKpiGrid"></div>
+      <div class="table-wrap">
+        <table class="tok-table">
+          <thead>
+            <tr>
+              <th>模型与任务分工</th>
+              <th>运行环境</th>
+              <th class="num">调用次数</th>
+              <th class="num">输入 / 条件 Token</th>
+              <th class="num">输出 / 潜空间 Token</th>
+              <th class="num">合计 Token</th>
+              <th>占比</th>
+              <th>耗时 / 产出详情</th>
+            </tr>
+          </thead>
+          <tbody id="tokenTableBody"></tbody>
+          <tfoot id="tokenTableFoot"></tfoot>
+        </table>
+      </div>
+      <div class="tok-notes" id="tokenNotes"></div>
+    </section>
+  </div>
+
+  <div class="modal" id="shotModal" hidden>
+    <div class="modal-backdrop" id="modalCloseBg"></div>
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <button class="modal-x" id="modalCloseBtn" type="button" aria-label="关闭">✕</button>
+      <div class="modal-media">
+        <img id="mImg" alt="关键帧高清预览">
+        <div class="modal-nav">
+          <button class="btn" id="mPrev" type="button">← 上一镜</button>
+          <button class="btn primary" id="mJump" type="button">🎬 跳转正片本镜播放</button>
+          <button class="btn" id="mNext" type="button">下一镜 →</button>
+        </div>
+      </div>
+      <div class="modal-meta">
+        <div class="m-top" id="mMetaTop"></div>
+        <h3 id="mTitle"></h3>
+        <div class="m-tags" id="mTags"></div>
+        <div class="m-block"><h4>中文镜头脚本</h4><p id="mSummary"></p></div>
+        <div class="m-block"><h4>镜头语言与转场</h4><p id="mCamera"></p></div>
+        <details class="m-details">
+          <summary>查看完整 AI 生成提示词（关键帧 + 运镜防穿模描述）</summary>
+          <div class="prompt-box"><small>关键帧 Prompt：</small><p id="mKfPrompt"></p></div>
+          <div class="prompt-box"><small>视频动态 Prompt：</small><p id="mVidPrompt"></p></div>
+        </details>
+      </div>
+    </div>
+  </div>
+  <script src="/watch/looking-at-you/app.js"></script>
+</body>
+</html>

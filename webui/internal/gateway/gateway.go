@@ -39,14 +39,15 @@ var reqStartTimeKey = gatewayContextKey{}
 
 // ModelGateway authenticates incoming API keys and proxies requests to the model backend /v1/* endpoints.
 type ModelGateway struct {
-	cfg      ModelRouteConfig
-	keyStore *keys.Store
-	upstream *url.URL
-	proxy    *httputil.ReverseProxy
-	expander *promptexpand.Expander
-	loras    atomic.Pointer[loras.Registry]
-	llmCtx   *contextWindowCache
-	inflight atomic.Int64
+	cfg        ModelRouteConfig
+	keyStore   *keys.Store
+	upstream   *url.URL
+	proxy      *httputil.ReverseProxy
+	expander   *promptexpand.Expander
+	loras      atomic.Pointer[loras.Registry]
+	llmCtx     *contextWindowCache
+	videoCoord *videoNPU7Coordinator
+	inflight   atomic.Int64
 }
 
 // Target 返回该网关绑定的模型目标标识（llm/t2i/i2i/image/video/music）。
@@ -73,6 +74,25 @@ func (g *ModelGateway) SetPromptExpander(e *promptexpand.Expander) {
 // SetLoraRegistry 挂载动态 LoRA 注册中心，用于查询 /loras、/models 注入与请求体快捷补全。
 func (g *ModelGateway) SetLoraRegistry(r *loras.Registry) {
 	g.loras.Store(r)
+}
+
+// EnableNPU7MusicMutex 为视频网关启用 NPU 7 音乐避让协调器（发现音乐推理时自动延迟排队/等待释放）。
+func (g *ModelGateway) EnableNPU7MusicMutex(musicBaseURL, spoolDir string) {
+	if g == nil || g.cfg.Target != keys.TargetVideo {
+		return
+	}
+	if g.videoCoord != nil {
+		g.videoCoord.Close()
+	}
+	g.videoCoord = newVideoNPU7Coordinator(musicBaseURL, g.upstream.String(), g.cfg.Prefix, spoolDir)
+}
+
+// QueuedCount 返回延迟等待队列中的视频任务数量。
+func (g *ModelGateway) QueuedCount() int {
+	if g == nil || g.videoCoord == nil {
+		return 0
+	}
+	return g.videoCoord.QueuedCount()
 }
 
 // NewModelGateway constructs a streaming-friendly authenticated reverse proxy for one model service.
@@ -212,12 +232,32 @@ func (g *ModelGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.cfg.Target == keys.TargetT2I && r.Method == http.MethodPost && subPath == "/images/generations" {
 		g.prepareT2IGenerationJSON(r)
 	}
-	isMetadataRead := r.Method == http.MethodGet && (subPath == "/models" || subPath == "/loras")
+	isMetadataRead := isGatewayReadOnlyPath(g.cfg.Target, r.Method, subPath)
 	if !isMetadataRead {
 		g.inflight.Add(1)
 		defer g.inflight.Add(-1)
 	}
+	if g.videoCoord != nil && g.videoCoord.Handle(w, r, subPath, g.proxy) {
+		return
+	}
 	g.proxy.ServeHTTP(w, r)
+}
+
+func isGatewayReadOnlyPath(target, method, subPath string) bool {
+	if method == http.MethodGet && (subPath == "/models" || subPath == "/loras") {
+		return true
+	}
+	if target == keys.TargetMusic && method == http.MethodGet {
+		if subPath == "/status" || subPath == "/queue" || subPath == "/tasks" || strings.HasPrefix(subPath, "/tasks/") {
+			return true
+		}
+	}
+	if target == keys.TargetVideo && method == http.MethodGet {
+		if subPath == "/videos" || strings.HasPrefix(subPath, "/videos/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *ModelGateway) mutateJSONPayload(r *http.Request, fn func(payload map[string]any) bool) {

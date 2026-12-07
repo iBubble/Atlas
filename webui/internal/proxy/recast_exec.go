@@ -116,6 +116,12 @@ func (p *RecastProxy) execute(ctx context.Context, in recastJobInput, params map
 	if err != nil {
 		return nil, err
 	}
+	if err := waitForMusicNPU7Idle(ctx, p.client, p.musicBaseURL, func() {
+		p.tasks.SetCustomStage(taskID, "waiting_npu", "等待 NPU 7 外部音乐任务完成", "检测到开放 API 音乐创作正在占用 NPU 7，完成后将立即启动换角视频渲染…", 34)
+	}); err != nil {
+		return nil, err
+	}
+	p.tasks.ClearCustomStage(taskID)
 	upRes, err := submitAndAwaitVideo(ctx, p.client, p.videoBaseURL, contentType, formBody)
 	if err != nil {
 		return nil, err

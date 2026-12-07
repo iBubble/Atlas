@@ -21,6 +21,7 @@ import (
 // MTVProxy orchestrates YuE2 song audio + MiniMax-H3 (T2VA/FL2VA/Ref2VA) + CPU FFmpeg MTV synthesis.
 type MTVProxy struct {
 	videoBaseURL   string
+	musicBaseURL   string
 	zImageBaseURL  string
 	turboFL2VPath  string
 	turboRef2VPath string
@@ -60,6 +61,11 @@ func (p *MTVProxy) SetSubtitleClient(c *subtitle.Client) { p.subtitles = c }
 
 // SetVoiceCloneClient attaches AI voiceprint learning and singing conversion for Tab 4 MTV.
 func (p *MTVProxy) SetVoiceCloneClient(c *voiceclone.Client) { p.voiceClone = c }
+
+// SetMusicBaseURL 绑定 YuE2 音乐服务地址，避免与外部音乐创作争抢 NPU 7。
+func (p *MTVProxy) SetMusicBaseURL(u string) {
+	p.musicBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+}
 
 type mtvJobInput struct {
 	MusicFilename  string

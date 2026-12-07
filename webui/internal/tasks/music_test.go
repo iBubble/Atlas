@@ -236,3 +236,67 @@ func TestElapsedExcludesQueueWaitAndStageETABound(t *testing.T) {
 		t.Fatalf("expected finished task total elapsed=30s excluding queue wait, got s=%d ms=%d", got2Done.ElapsedSeconds, got2Done.ElapsedMS)
 	}
 }
+
+
+func TestNPU67VideoAndMusicMutexAndWaitStage(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "yue2.log")
+	appendFile(t, logFile, "boot\n")
+	m := NewManager(map[string]int{"voiceclone": 1})
+	m.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv", "music")
+	m.SetLogsDir(dir)
+
+	var maxConcurrent int32
+	var active int32
+	startedV := make(chan struct{})
+	releaseV := make(chan struct{})
+	startedM := make(chan struct{})
+	releaseM := make(chan struct{})
+
+	tv := m.Submit("video", "海浪", nil, 5*time.Second, func(ctx context.Context) (map[string]any, error) {
+		cur := atomic.AddInt32(&active, 1)
+		if cur > atomic.LoadInt32(&maxConcurrent) {
+			atomic.StoreInt32(&maxConcurrent, cur)
+		}
+		close(startedV)
+		<-releaseV
+		atomic.AddInt32(&active, -1)
+		return map[string]any{"ok": true}, nil
+	})
+	<-startedV
+	waitTaskStatus(t, m, tv.ID, StatusRunning)
+
+	tm := m.Submit("music", "夜空星海", map[string]any{"cot": "full"}, 5*time.Second, func(ctx context.Context) (map[string]any, error) {
+		cur := atomic.AddInt32(&active, 1)
+		if cur > atomic.LoadInt32(&maxConcurrent) {
+			atomic.StoreInt32(&maxConcurrent, cur)
+		}
+		close(startedM)
+		<-releaseM
+		atomic.AddInt32(&active, -1)
+		return map[string]any{"ok": true}, nil
+	})
+	time.Sleep(20 * time.Millisecond)
+
+	snapM, _ := m.Get(tm.ID)
+	if snapM.Status != StatusQueued || snapM.QueuePosition != 1 || !strings.Contains(snapM.ProgressDetail, "占用 NPU 6–7") {
+		t.Fatalf("expected music queued behind video on npu67, got %+v", snapM)
+	}
+
+	close(releaseV)
+	waitTaskStatus(t, m, tv.ID, StatusSucceeded)
+	<-startedM
+	waitTaskStatus(t, m, tm.ID, StatusRunning)
+
+	appendFile(t, logFile, "[2026-12-07 10:00:05,000] [INFO] [song-w] 检测到 NPU 7 正在执行 MiniMax-H3 视频任务 (running=1 waiting=0)，排队等待释放...\n")
+	snapMRun, _ := m.Get(tm.ID)
+	if snapMRun.Stage != StageEncoding || !strings.Contains(snapMRun.StageLabel, "等待 NPU 7 视频任务完成") {
+		t.Fatalf("expected waiting_npu stage from yue2.log, got %+v", snapMRun)
+	}
+
+	close(releaseM)
+	waitTaskStatus(t, m, tm.ID, StatusSucceeded)
+	if atomic.LoadInt32(&maxConcurrent) != 1 {
+		t.Fatalf("npu67 video/music mutex violated: maxConcurrent=%d", maxConcurrent)
+	}
+}

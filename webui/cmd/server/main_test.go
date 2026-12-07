@@ -85,9 +85,9 @@ func TestBuildMuxEndpointsAndGatewayHotRotation(t *testing.T) {
 	}
 	authenticator := auth.New(cfg.AccessKey, cfg.SessionSecret, false)
 	authenticator.SetKeyProvider(func() string { return keyStore.Get(keys.TargetWebUI) })
-	taskMgr := tasks.NewManager(map[string]int{"video": 1, "music": 1})
+	taskMgr := tasks.NewManager(map[string]int{"voiceclone": 1})
 	taskMgr.BindConcurrencyGroup("npu5", 1, "z_image", "qwen_edit", "image")
-	taskMgr.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv")
+	taskMgr.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv", "music")
 	npu5Ctrl := npu5.NewController(cfg.SwitchdBaseURL, "", taskMgr)
 	checker := status.NewChecker([]status.Endpoint{
 		{ID: "llm", Name: "Qwen3.8-27B", Port: 29101, BaseURL: cfg.LLMBaseURL},

@@ -96,7 +96,7 @@ flowchart TB
 | `srvor-subtitle` | `127.0.0.1:29196` | 仅回环 | 纯 CPU Whisper / ONNX 白模 / FFmpeg MTV 边车 |
 
 - **FRP 长连接与抗断配置**：`frps v0.67.0`（`vhostHTTPTimeout=3600`、`tcpKeepalive=7200`）；`frpc v0.72.0`（`tcpMux=true`、`poolCount=5`、`heartbeatInterval=20`）。
-- **容器安全、并发锁与「永不超时」任务调度基线**：新增容器统一 `Privileged=false`、`CapAdd=None`、`SecurityOpt=[label=disable]`、`FROM scratch`；WebUI 使用分组串行信号量：`npu5`（并发 `1`，串联 `z_image`/`qwen_edit`/`image`）、`npu67`（并发 `1`，串联 `video`/`recast`/`mtv`）、`music`（并发 `1`）、`voiceclone`（并发 `1`）。异步任务超时配置 `WEBUI_{IMAGE,VIDEO,MUSIC,SUBTITLE}_TIMEOUT_S` 默认均为 **`0`（不设强制超时上限，HTTP 客户端仅限制 TCP 建连 `10s`，仅响应用户主动取消）**；若显式配置正数超时，也仅在获取对应硬件并发信号量后才开始计时（避免高并发排队期间误超时）。
+- **容器安全、并发锁与「永不超时」任务调度基线**：新增容器统一 `Privileged=false`、`CapAdd=None`、`SecurityOpt=[label=disable]`、`FROM scratch`；WebUI 使用分组串行信号量：`npu5`（并发 `1`，串联 `z_image`/`qwen_edit`/`image`）、`npu67`（并发 `1`，串联 `video`/`recast`/`mtv`/`music`，并与开放网关 `/v1/video`、`/v1/music` 联动实现跨链路 NPU 6–7 视频/音乐互斥）、`voiceclone`（并发 `1`）。异步任务超时配置 `WEBUI_{IMAGE,VIDEO,MUSIC,SUBTITLE}_TIMEOUT_S` 默认均为 **`0`（不设强制超时上限，HTTP 客户端仅限制 TCP 建连 `10s`，仅响应用户主动取消）**；若显式配置正数超时，也仅在获取对应硬件并发信号量后才开始计时（避免高并发排队期间误超时）。
 - **单排顶栏与实时硬件/队列遥测（`GET /api/telemetry`）**：`webui/internal/telemetry/` 实时聚合宿主机 `NPU 4–7`（功率/温度/AICore/显存）、`NPU 0–3` 现网参考功耗与核心负载、CPU/内存状态及 6 大模型并发队列快照；内置 `normalizeOmniDiffusionMetric` 修正 `vLLM-Omni` 扩散模型在单并发异步推理期间 `/metrics` 上报 `running=0, waiting>0` 的口径误报；前端顶栏（`core.js`/`styles.css`）采用桌面端单排紧凑胶囊与悬停实时详情卡。
 - **任务耗时剔除排队与阶段/总 ETA 校准**：任务引擎（`tasks/progress.go`、`manager.go`、`music_progress.go`）严格从获取到计算资源（`StartedAt`）起算耗时（排队中及排队中取消耗时恒为 `0`），并将音乐生成的顶部全曲总剩余 `ETASeconds` 与下方 `ProgressDetail`「本阶段约剩」（强制约束 `stageRem <= totalRem`）拆分展示；前端排队卡片固定显示「排队等待中」且不跳秒，运行态按 `(status, stage, serverEta)` 动态刷新倒计时上限消除跨阶段倒挂。
 - **统一 LoRA 注册中心（`GET /api/loras`）**：`webui/internal/loras/registry.go` 动态扫描校验 `/mnt/data/srvor/weights/loras/catalog.json` 与官方 Turbo 权重，统一纳管 `t2i`（6 款）、`i2i`（5 款）、`image`（4 款）、`video`（4 款）共 19 款已验证 PEFT LoRA，经前端 `mountLoraPicker` 及 `/v1/*` 网关按模型按任务透传生效。
@@ -148,7 +148,7 @@ flowchart TB
   - **三种任务模式、Turbo LoRA 与风格 LoRA**：`t2va`（文生音视频）、`fl2va`（1~2 张首尾帧，支持 `FL2V 4-step Turbo LoRA`）、`ref2va`（参考图/视频主体一致生成，支持 `Ref2V 8-step Turbo LoRA`），`fps=24`、`short_edge=768`；支持选配 4 款已验证 `MiniMax-H3` PEFT LoRA（`Realism Slider`、`Locked Stabilization`、`Bullet Time`、`Video Age Slider`）。
   - **单镜视频断点续接**：通过 `resume_video_jobs.json` 与 `videoProxy.ResumeFromFile` 支持 WebUI 重启后无损接管正在推理中的单镜上游视频任务。
 - **纯 CPU AI 对口型与硬字幕边车（`srvor-voiceclone` + `srvor-subtitle`）**：
-  - 勾选 **「👄 开启 AI 对口型」** 后，WebUI 自动先经 `srvor-voiceclone` `POST /v1/voices/separate-vocals` 剥离 16kHz 单声道纯人声，再调用 `srvor-subtitle` `POST /v1/videos/lip-sync`（`subtitle/lipsync.py`：`SCRFD-2.5G` + `Wav2Lip-GAN-96` + `GFPGAN-1.4` CPU ONNX 流水线）逐帧对齐歌手/人物唇形，随后可串联硬字幕烧录。
+  - 勾选 **「👄 开启 AI 对口型」** 后，WebUI 自动先经 `srvor-voiceclone` `POST /v1/voices/separate-vocals` 剥离 16kHz 单声道纯人声，再调用 `srvor-subtitle` `POST /v1/videos/lip-sync`（`subtitle/lipsync.py`：`SCRFD-2.5G` + `Wav2Lip-GAN-96` + `GFPGAN-1.4` CPU ONNX 流水线，内置**正脸置信度门控、关键点旋转校平与精准口周渐变蒙版**）逐帧对齐歌手/人物唇形，随后可串联硬字幕烧录。
   - 勾选硬字幕后调用 `POST /v1/subtitles/burn`：`ffmpeg` 提取 16kHz 单声道 WAV -> `faster-whisper small`（INT8 CPU, `SUBTITLE_CPU_THREADS=12`）带 VAD 转写 -> `Qwen3.8` 校对与中英互译（支持 `zh`/`en`/`zh,en`）-> 生成 ASS 自适应字体字幕 -> FFmpeg `4.2.4`（`libx264 -preset fast -crf 18`, 音频 `-c:a copy`）烧录，静音自动跳过保留原片。
 - **核心接口**：`POST /api/videos/tasks`；网关：`POST /v1/video/videos/sync`。
 
@@ -165,6 +165,7 @@ flowchart TB
 ### 菜单 7：音乐创作 & AI MTV 导演工坊（`/music`）
 - **定位与入口**：全栈音乐与 MTV 一站式创作台 `/music`（`music.js`、`webui/internal/proxy/music*.go`、`mtv*.go`、`webui/internal/promptexpand/music_compose.go`、`music_from_image.go`、`mtv_storyboard.go`）。
 - **核心引擎**：`srvor-yue2`（`YuE2-3B` + `YuE2-Vae` + `SheetSage2` + `MERT-v2-FullSong`），作为 `srvor-h3-video` 同容器隔离 venv 协驻进程常驻 `NPU 7`（`127.0.0.1:29109`），输出 `48 kHz` 立体声 `FLAC / WAV / MP3`。
+  - **断连秒级中止、异步任务队列与 NPU 6–7 跨链路互斥**：`music/server.py` 为同步接口接入 `_run_request_cancellable` 断连监听，客户端超时挂断后立即触发 `yue2` 原生 `cancelled` 回调安全中止并释放引擎锁，消除僵尸任务排队雪崩；新增 `music/task_manager.py`（FIFO 异步队列与磁盘持久化）暴露 `POST/GET/DELETE /v1/music/tasks*` 与 `/v1/music/{status,queue}`；`engine.py` 探测 `MiniMax-H3` `/metrics` 自动进入 `waiting_npu` 避让，同时 WebUI `npu67` 并发组与视频网关（`video_npu7_mutex.go`）延迟队列双向避让音乐推理，避免共卡 `5–8×` 降速。
 - **五大工作流与全流程（1~5）自定义声纹支持**：
   1. **原创文生歌曲（`1. 原创文生歌曲`）**：集成 `Qwen3.8-27B` AI 灵感作曲助手（`POST /api/music/compose-prompt`），一键生成英文曲风标签 + 分段歌词（`[intro]`/`[verse]`/`[chorus]`/`[bridge]`/`[outro]`）；通过 `music_progress.go` 实时解析 `yue2.log` 速率实现秒级平滑 ETA 倒计时；支持勾选 **「生成完自动触发 MV（`auto_mtv`）」**，全曲出炉后自动联动生成对应 MV（含模式/比例/转场/字幕风格与可选 AI 对口型）。
   2. **图生歌曲（`2. 🖼️ 图生歌曲`）**：支持本地上传或从作品画廊选取 1~4 张参考图，由 `Qwen3.8-27B`（`POST /api/music/compose-from-image`、`promptexpand/music_from_image.go`）多模态赏析画面意境与情绪脉络，自动谱写匹配曲风标签与分段歌词，支持预览微调或一键直出歌曲，同样支持勾选 `auto_mtv` 自动直出 MV。
@@ -176,7 +177,7 @@ flowchart TB
      - **10 款艺术字字幕预设与实时视觉下拉选框**：内置 `classic`（现代净白）、`brush_ink`（水墨狂草 `Ma Shan Zheng`）、`cursive_wind`（龙藏行草 `Long Cang`）、`xiaowei_art`（站酷小薇 `ZCOOL XiaoWei`）、`neon_cyber`（赛博霓虹）、`gold_luxury`（香槟鎏金）、`cinnabar_seal`（朱砂丹印）、`aurora_dream`（极光梦幻）、`retro_amber`（复古胶片）、`minimal_float`（极简清透），宿主机 `/usr/share/fonts/custom-art/` 只读挂载至 WebUI `/art-fonts/` 与 `srvor-subtitle` 共同渲染所见即所得效果；
      - **FFmpeg 4.2.4 真叠化合成**：支持 `crossfade`（叠化）、`fade_black`、`fade_white`、`none`，24fps 精确整帧对齐与 `48 kHz` 立体声混音。
   - **全流程（1~5）通用自定义声纹**：音乐页底部共用「自定义演唱声音」组件，在 **1/2/3/4/5 全流程工作台**均支持三选一：**默认 AI 原声**、**选择系统已有声纹**（`/api/music/voices`）、或**直接上传声音片段文件**（后端在创作/翻唱/MTV 执行时自动调用 `resolveOrLearnVoice` 学习 192 维声纹并经 `Seed-VC` 零样本替换人声且保持原伴奏无损重混，同时通过 `/v1/progress` 轮询同步实时剩余时间展示）。
-- **核心接口**：`POST /api/music/{compose-prompt,compose-from-image,plan,transcribe,tasks}`、`GET/POST/DELETE /api/music/voices/*`、`POST /api/music/mtv/{storyboard,extract-lyrics,tasks}`；网关：`/v1/music/*`。
+- **核心接口**：`POST /api/music/{compose-prompt,compose-from-image,plan,transcribe,tasks}`、`GET/POST/DELETE /api/music/voices/*`、`POST /api/music/mtv/{storyboard,extract-lyrics,tasks}`；网关：`GET /v1/music/{models,status,queue}`、`POST/GET/DELETE /v1/music/tasks*`、`POST /v1/music/{generations,plan,transcribe,audio/speech}`。
 
 ### 菜单 8：声音克隆工坊（`/voiceclone`）
 - **定位与入口**：独立菜单 `/voiceclone`（`voiceclone.js`、`webui/internal/proxy/voiceclone_exec.go`、`webui/internal/voiceclone/client.go`）。
@@ -194,13 +195,13 @@ flowchart TB
 - **核心接口**：`POST /api/voiceclone/tasks`、`GET /v1/progress`、`POST /v1/cancel`、`POST /v1/voices/{learn,convert,tts-clone,separate-vocals}`、`GET/DELETE /v1/voices/*`。
 
 ### 菜单 9：作品画廊（`/gallery`）与免登录展映分享
-- **定位与入口**：统一持久化媒体资产归档 `/gallery`（`gallery.js`、`webui/internal/gallery/`）及免登录公开展映页 `/watch/redland`（`webui/internal/share/`）。
+- **定位与入口**：统一持久化媒体资产归档 `/gallery`（`gallery.js`、`webui/internal/gallery/`）及免登录公开展映页 `/watch/redland` 与 `/watch/looking-at-you`（`webui/internal/share/`）。
 - **核心能力**：
   - 统一持久化管理 `images/`、`videos/`、`music/`（包含 `YuE2` 歌曲、`Seed-VC` 克隆音频与带 MTV 歌词的视频）及旁路 `<filename>.json` 元数据（风格、歌词、ABC 乐谱、音色名、耗时、参数）。
   - **低带宽缩略图缓存与悬停懒加载**：`webui/internal/gallery/thumb.go` 支持 `GET /outputs/*?thumb=1`（图片缩放至最长边 `480px` JPEG Q80、视频调用 `srvor-subtitle` `GET /v1/media/thumbnail` 抽帧，均落盘 `.thumbs/` 并内置单飞并发去重），列表默认加载缩略图，悬停或点击再按需拉取原片播放。
   - 支持 `/outputs/*` `HTTP Range 206` 分片流畅播放与下载（`?download=1`）。
-  - 支持单条/批量删除（同步清理磁盘文件与元数据）、打包压缩批量下载（`POST /api/gallery/batch-download`）以及独立免登录展映白名单分发（`GET /watch/redland/*`）。
-- **核心接口**：`GET/DELETE /api/gallery/*`、`POST /api/gallery/batch-{delete,download}`、`GET /outputs/*`（支持 `?thumb=1` / `?download=1`）、`GET /watch/redland/*`。
+  - 支持单条/批量删除（同步清理磁盘文件与元数据）、打包压缩批量下载（`POST /api/gallery/batch-download`）以及独立免登录展映白名单分发（`GET /watch/redland/*`、`GET /watch/looking-at-you/*`）。
+- **核心接口**：`GET/DELETE /api/gallery/*`、`POST /api/gallery/batch-{delete,download}`、`GET /outputs/*`（支持 `?thumb=1` / `?download=1`）、`GET /watch/{redland,looking-at-you}/*`。
 
 ### 菜单 10：API 接口与热改密钥（`/api-docs`）
 - **定位与入口**：OpenAI 兼容接口文档与 API Key 热控制台 `/api-docs`（`api-docs.js`、`webui/internal/endpoints/`、`webui/internal/keys/`、`webui/internal/gateway/`）。
@@ -215,8 +216,13 @@ flowchart TB
 | `/v1/t2i/*` | `Z-Image-Turbo` (`:29103`) | `GET /v1/t2i/models`、`POST /v1/t2i/images/generations`（自动补齐 9 步/`0.0`） |
 | `/v1/i2i/*` | `Qwen-Image-Edit` (`:29105`) | `GET /v1/i2i/models`、`POST /v1/i2i/images/edits` |
 | `/v1/image/*` | `MiniMax-H3-Image` (`:29106`) | `GET /v1/image/models`、`POST /v1/image/images/{generations,edits}` |
-| `/v1/video/*` | `MiniMax-H3` (`:29102`) | `GET /v1/video/models`、`POST /v1/video/videos/sync` |
-| `/v1/music/*` | `YuE2-3B + SheetSage2` (`:29109`) | `GET /v1/music/models`、`POST /v1/music/{generations,plan,transcribe,audio/speech}` |
+| `/v1/video/*` | `MiniMax-H3` (`:29102`) | `GET /v1/video/{models,loras}`、`POST/GET/DELETE /v1/video/videos/*`、`POST /v1/video/videos/sync`（自动避让 NPU 7 音乐） |
+| `/v1/music/*` | `YuE2-3B + SheetSage2` (`:29109`) | `GET /v1/music/{models,status,queue}`、`POST/GET/DELETE /v1/music/tasks/*`（含 `/content`、`/cancel`）、`POST /v1/music/{generations,plan,transcribe,audio/speech}` |
+
+- **YuE2-3B 公网开放接口调用最佳实践**：
+  - **探活与排队探测**：使用 `GET /v1/music/models` 或 `GET /v1/music/status`（毫秒级返回，含 `video_busy`/`npu7_active`/`queued_count`）。
+  - **全曲生成推荐异步三步流**：`POST /v1/music/tasks` -> 轮询 `GET /v1/music/tasks/{id}` -> 下载 `GET /v1/music/tasks/{id}/content`（加 `?format=json` 可返回 Base64 与 ABC 乐谱），彻底免疫 `180s` 代理超时与 `socket hang up`。
+  - **短烟测与同步调用**：同步 `/v1/music/generations` 若用于短烟测探针，请显式传 `"cot": "off"`、`"cfg_scale": 1.0`、`"max_new_tokens": 200`（NPU 7 空闲时约 `25–35s` 返回）；客户端断连时网关与服务端将立即安全中止推理并释放锁。
 
 ### 独立工坊：学生设计作业 AI 全链路视频工坊（`srvor-studio`）
 - **定位与入口**：独立 Go 1.24 零第三方依赖应用（`127.0.0.1:29107 -> FRP :29105`，`studio/`）。
@@ -246,9 +252,9 @@ flowchart TB
 | `LoRA 适配权重库` | `/mnt/data/srvor/weights/loras/`（`catalog.json` + 4 底座目录） | 19 款已验证 PEFT LoRA（`t2i:6` / `i2i:5` / `image:4` / `video:4`） | WebUI `/api/loras` 动态加载校验 |
 
 ### 3.2 本地源码仓库结构（`KUNGONG/`）
-- `webui/`：Go 1.24 后端（共 19 个包：`cmd/server`、`internal/{auth,config,endpoints,gallery,gateway,keys,loras,npu5,promptexpand,proxy,share,status,subtitle,tasks,telemetry,voiceclone,web}`）、前端脚本（`core.js`、`chat.js`、`chat-attachments.js`、`doc-utils.js`、`media-reader.js`、`office-{word,sheet,ppt}.js`、`text-zip-reader.js`、`t2i.js`、`i2i.js`、`image.js`、`video.js`、`recast.js`、`music.js`、`voiceclone.js`、`gallery.js`、`api-docs.js`）、离线 `pdfjs-dist@4.10.38`、`Dockerfile`、`start_webui.sh`。
+- `webui/`：Go 1.24 后端（共 19 个包：`cmd/server`、`internal/{auth,config,endpoints,gallery,gateway,keys,loras,npu5,promptexpand,proxy,share,status,subtitle,tasks,telemetry,voiceclone,web}`，含 `gateway/video_npu7_mutex.go` 延迟队列与 `share/templates/watch_{redland,looking_at_you}.*` 展映页）、前端脚本（`core.js`、`chat.js`、`chat-attachments.js`、`doc-utils.js`、`media-reader.js`、`office-{word,sheet,ppt}.js`、`text-zip-reader.js`、`t2i.js`、`i2i.js`、`image.js`、`video.js`、`recast.js`、`music.js`、`voiceclone.js`、`gallery.js`、`api-docs.js`）、离线 `pdfjs-dist@4.10.38`、`Dockerfile`、`start_webui.sh`。
 - `studio/`：独立工坊 Go 1.24 源码与部署脚本（`deploy/{srvor-studio.service,start_studio.sh}`）。
-- `music/`：`YuE2-3B + SheetSage2` FastAPI 推理引擎（`engine.py`、`server.py`、`test_music.py`、`start_yue2.sh`）。
+- `music/`：`YuE2-3B + SheetSage2` FastAPI 推理引擎（`engine.py`、`task_manager.py`、`server.py`、`test_music.py`、`start_yue2.sh`）。
 - `subtitle/`：纯 CPU Whisper 字幕、3D 白模、AI 对口型与 MTV 合成引擎（`server.py`、`asr.py`、`lipsync.py`、`postprocess.py`、`renderer.py`、`mtv_composer.py`、`whitemodel.py`、`whitemodel_shader.py`、`media_analyzer.py`、`test_subtitle.py`、`test_whitemodel.py`）。
 - `voiceclone/`：纯 CPU 声纹学习、TTS 克隆与歌声转换微服务（`engine.py`、`profiles.py`、`server.py`、`test_voiceclone.py`、`start_voiceclone.sh`）。
 - `Records/`：部署验收文档（`deploy_progress.md`）与跨会话状态存档（`work_status.md`）。
@@ -265,7 +271,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o srvor-webui .
 cd studio && go vet ./... && go test -count=1 ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o srvor-studio ./cmd/studio
 
-# 3. 字幕、白模与声音克隆微服务 Python 单元测试
+# 3. 音乐、字幕、白模与声音克隆微服务 Python 单元测试
+python3 -m pytest music/test_music.py -v
 python3 -m unittest subtitle/test_subtitle.py subtitle/test_whitemodel.py voiceclone/test_voiceclone.py
 
 # 4. 宿主机日常巡检与发布（含 WebUI 无损空闲热更新守护）

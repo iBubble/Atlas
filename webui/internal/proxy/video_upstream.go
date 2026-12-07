@@ -363,3 +363,59 @@ func extractVideoJobError(job upstreamVideoJob, raw []byte, statusCode int) stri
 	}
 	return readUpstreamError(bytes.NewReader(raw), statusCode)
 }
+
+var musicNPU7PollInterval = 2 * time.Second
+
+func probeMusicNPU7Active(ctx context.Context, client *http.Client, musicBaseURL string) bool {
+	base := strings.TrimRight(strings.TrimSpace(musicBaseURL), "/")
+	if base == "" {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/v1/status", nil)
+	if err != nil {
+		return false
+	}
+	shortClient := &http.Client{Timeout: 1500 * time.Millisecond}
+	if client != nil && client.Transport != nil {
+		shortClient.Transport = client.Transport
+	}
+	resp, err := shortClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var st struct {
+		NPU7Active bool `json:"npu7_active"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&st); err != nil {
+		return false
+	}
+	return st.NPU7Active
+}
+
+// waitForMusicNPU7Idle 探测开放网关外部音乐任务是否正在占用 NPU 7；仅当 npu7_active=true 时轮询等待。
+func waitForMusicNPU7Idle(ctx context.Context, client *http.Client, musicBaseURL string, onWait func()) error {
+	if strings.TrimSpace(musicBaseURL) == "" || !probeMusicNPU7Active(ctx, client, musicBaseURL) {
+		return nil
+	}
+	if onWait != nil {
+		onWait()
+	}
+	ticker := time.NewTicker(musicNPU7PollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if !probeMusicNPU7Active(ctx, client, musicBaseURL) {
+				return nil
+			}
+		}
+	}
+}

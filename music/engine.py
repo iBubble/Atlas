@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 import wave
 
@@ -31,6 +32,21 @@ DEFAULT_VAE_DIR = "/mnt/data/srvor/weights/YuE2-Vae"
 DEFAULT_SHEETSAGE_DIR = "/mnt/data/srvor/weights/SheetSage2"
 DEFAULT_MERT2_DIR = "/root/.cache/yue2/MERT-v2-FullSong"
 DEFAULT_LOG_PATH = "/logs/yue2.log"
+DEFAULT_VIDEO_URL = "http://127.0.0.1:29102"
+
+
+class GenerationCancelledError(InterruptedError):
+    """客户端断连或用户主动取消音乐任务时抛出的受控中止异常。"""
+
+
+def _is_same_stream_file(target: str) -> bool:
+    """检查标准输出是否已重定向到目标日志文件，避免 FileHandler 重复输出同一行。"""
+    try:
+        out_stat = os.fstat(sys.stdout.fileno())
+        tgt_stat = os.stat(target)
+        return (out_stat.st_dev, out_stat.st_ino) == (tgt_stat.st_dev, tgt_stat.st_ino)
+    except OSError:
+        return False
 
 
 def configure_music_logger(log_path: Optional[str] = None) -> logging.Logger:
@@ -47,12 +63,65 @@ def configure_music_logger(log_path: Optional[str] = None) -> logging.Logger:
     if target and not has_file:
         try:
             Path(target).parent.mkdir(parents=True, exist_ok=True)
-            file_handler = logging.FileHandler(target, encoding="utf-8")
-            file_handler.setFormatter(fmt)
-            logger.addHandler(file_handler)
+            if not _is_same_stream_file(target):
+                file_handler = logging.FileHandler(target, encoding="utf-8")
+                file_handler.setFormatter(fmt)
+                logger.addHandler(file_handler)
         except OSError as exc:
             logger.warning("无法写入音乐日志文件 %s: %s", target, exc)
     return logger
+
+
+def probe_video_busy(video_url: str, timeout: float = 1.5) -> Tuple[bool, Dict[str, int]]:
+    """探测 MiniMax-H3 /metrics，判断 NPU 6-7 当前是否有音视频推理或排队任务。"""
+    base = (video_url or "").strip().rstrip("/")
+    if not base or base.lower() in {"off", "none", "disabled", "false"}:
+        return False, {}
+    url = f"{base}/metrics"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False, {}
+            raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+    except Exception:
+        return False, {}
+
+    vllm_run = omni_run = vllm_wait = omni_wait = stage_wait = 0.0
+    for line in raw.splitlines():
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if "{" in ln and "}" in ln:
+            idx = ln.index("{")
+            end = ln.index("}", idx)
+            name = ln[:idx].strip()
+            rest = ln[end + 1 :].strip().split()
+        else:
+            parts = ln.split()
+            if len(parts) < 2:
+                continue
+            name, rest = parts[0], parts[1:]
+        if not rest:
+            continue
+        try:
+            val = float(rest[0])
+        except ValueError:
+            continue
+        if name == "vllm:num_requests_running":
+            vllm_run += val
+        elif name == "vllm_omni:num_requests_running":
+            omni_run += val
+        elif name == "vllm:num_requests_waiting":
+            vllm_wait += val
+        elif name == "vllm_omni:num_requests_waiting":
+            omni_wait += val
+        elif name == "vllm_omni:stage_waiting_requests":
+            stage_wait += val
+
+    running = int(round(max(vllm_run, omni_run)))
+    waiting = int(round(max(vllm_wait, omni_wait, stage_wait)))
+    return (running > 0 or waiting > 0), {"running": running, "waiting": waiting}
 
 
 def detect_compute_device(preferred: str = "auto") -> str:
@@ -283,6 +352,10 @@ class MusicEngine:
         mert2_dir: str = DEFAULT_MERT2_DIR,
         device: str = "auto",
         offload_on_decode: bool = False,
+        video_url: Optional[str] = None,
+        video_busy_probe: Optional[Callable[[], Tuple[bool, Dict[str, int]]]] = None,
+        video_poll_interval: Optional[float] = None,
+        video_wait_max_s: Optional[float] = None,
     ) -> None:
         configure_music_logger()
         self.yue2_dir = os.getenv("YUE2_MODEL_DIR", yue2_dir)
@@ -291,13 +364,150 @@ class MusicEngine:
         self.mert2_dir = os.getenv("MERT2_MODEL_DIR", mert2_dir)
         self.device_str = detect_compute_device(os.getenv("YUE2_DEVICE", device))
         self.offload_on_decode = offload_on_decode or os.getenv("YUE2_OFFLOAD_ON_DECODE", "0") == "1"
+        raw_vurl = os.getenv("YUE2_VIDEO_URL", DEFAULT_VIDEO_URL) if video_url is None else video_url
+        clean_vurl = (raw_vurl or "").strip()
+        self.video_url = "" if clean_vurl.lower() in {"", "off", "none", "disabled", "false"} else clean_vurl.rstrip("/")
+        self._video_busy_probe = video_busy_probe
+        self.video_poll_interval = max(0.05, float(
+            video_poll_interval if video_poll_interval is not None else os.getenv("YUE2_VIDEO_POLL_INTERVAL_S", "2.0")
+        ))
+        self.video_wait_max_s = max(0.0, float(
+            video_wait_max_s if video_wait_max_s is not None else os.getenv("YUE2_VIDEO_WAIT_MAX_S", "0")
+        ))
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._npu7_active = False
+        self._waiting_for_video = False
+        self._active_job: Optional[Dict[str, Any]] = None
+        self._lock_waiters = 0
         self._pipe = None
         self._sheetsage = None
         self.yue2_loaded = False
         self.vae_loaded = False
         self.sheetsage_loaded = False
         self.load_error: Optional[str] = None
+
+    def _probe_video_busy(self) -> Tuple[bool, Dict[str, int]]:
+        if self._video_busy_probe is not None:
+            try:
+                return self._video_busy_probe()
+            except Exception:
+                return False, {}
+        return probe_video_busy(self.video_url)
+
+    def _set_job_state(self, **fields: Any) -> Optional[Dict[str, Any]]:
+        with self._state_lock:
+            has_npu7 = "npu7_active" in fields
+            if has_npu7:
+                self._npu7_active = bool(fields.pop("npu7_active"))
+            has_wait = "waiting_for_video" in fields
+            if has_wait:
+                self._waiting_for_video = bool(fields.pop("waiting_for_video"))
+            if fields.get("clear_job"):
+                self._active_job = None
+                return None
+            fields.pop("clear_job", None)
+            if self._active_job is None:
+                self._active_job = {}
+            self._active_job.update(fields)
+            snap = dict(self._active_job)
+            if has_wait or "waiting_for_video" not in snap:
+                snap["waiting_for_video"] = self._waiting_for_video
+            if has_npu7 or "npu7_active" not in snap:
+                snap["npu7_active"] = self._npu7_active
+            return snap
+
+    @staticmethod
+    def _emit_progress(on_progress: Optional[Callable[[Dict[str, Any]], None]], snap: Optional[Dict[str, Any]]) -> None:
+        if on_progress is not None and snap is not None:
+            try:
+                on_progress(dict(snap))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _check_cancelled(cancelled: Optional[Callable[[], bool]], reason: str) -> None:
+        if cancelled is not None and cancelled():
+            raise GenerationCancelledError(reason)
+
+    def _acquire_lock_cancellable(self, cancelled: Optional[Callable[[], bool]]) -> None:
+        with self._state_lock:
+            self._lock_waiters += 1
+        try:
+            while True:
+                self._check_cancelled(cancelled, "任务在排队等待引擎锁期间已取消")
+                if self._lock.acquire(timeout=0.2):
+                    if cancelled is not None and cancelled():
+                        self._lock.release()
+                        raise GenerationCancelledError("任务在获取引擎锁前已取消")
+                    return
+        finally:
+            with self._state_lock:
+                self._lock_waiters = max(0, self._lock_waiters - 1)
+
+    def _wait_for_video_idle(
+        self,
+        req_id: str,
+        kind: str,
+        cancelled: Optional[Callable[[], bool]],
+        on_progress: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> None:
+        if not self.video_url and self._video_busy_probe is None:
+            return
+        busy, info = self._probe_video_busy()
+        if not busy:
+            return
+        snap = self._set_job_state(
+            id=req_id, kind=kind, stage="waiting_npu",
+            abc_tokens=0, semantic_tokens=0,
+            npu7_active=False, waiting_for_video=True,
+            started_at=time.time(),
+        )
+        self._emit_progress(on_progress, snap)
+        logger.info(
+            "[%s] 检测到 NPU 7 正在执行 MiniMax-H3 视频任务 (running=%d waiting=%d)，排队等待释放...",
+            req_id, info.get("running", 0), info.get("waiting", 0),
+        )
+        wait_start = time.monotonic()
+        last_probe = wait_start
+        try:
+            while True:
+                self._check_cancelled(cancelled, "任务在等待 NPU 7 释放期间已取消")
+                now_m = time.monotonic()
+                if self.video_wait_max_s > 0 and (now_m - wait_start) >= self.video_wait_max_s:
+                    logger.warning("[%s] 等待视频释放已达上限 %.1fs，继续尝试推理", req_id, self.video_wait_max_s)
+                    return
+                if (now_m - last_probe) >= self.video_poll_interval:
+                    last_probe = now_m
+                    busy, _ = self._probe_video_busy()
+                    if not busy:
+                        logger.info("[%s] 检测到 NPU 7 视频任务已空闲，立即启动音乐推理", req_id)
+                        return
+                time.sleep(min(0.2, self.video_poll_interval))
+        finally:
+            self._set_job_state(waiting_for_video=False)
+
+    def get_status(self) -> Dict[str, Any]:
+        """返回当前 YuE2 引擎占用、排队数及 MiniMax-H3 共卡忙碌状态。"""
+        with self._state_lock:
+            job = dict(self._active_job) if self._active_job is not None else None
+            npu7_active = self._npu7_active
+            waiting_for_video = self._waiting_for_video
+            lock_waiters = self._lock_waiters
+        video_busy, vinfo = self._probe_video_busy()
+        ready = bool(self.yue2_loaded and self.vae_loaded and self.sheetsage_loaded)
+        return {
+            "ready": ready,
+            "device": self.device_str,
+            "busy": job is not None,
+            "npu7_active": npu7_active,
+            "waiting_for_video": waiting_for_video,
+            "video_busy": video_busy,
+            "video_running": vinfo.get("running", 0),
+            "video_waiting": vinfo.get("waiting", 0),
+            "lock_waiters": lock_waiters,
+            "active_job": job,
+        }
 
     def ensure_loaded(self) -> None:
         """线程安全地将三个模型全部加载并常驻目标计算设备。"""
@@ -426,48 +636,100 @@ class MusicEngine:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         cfg_scale: Optional[float] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        req_id: Optional[str] = None,
     ) -> PlanResult:
         """执行第一阶段 ABC 乐谱规划。"""
+        self._check_cancelled(cancelled, "乐谱规划在初始化前已取消")
         self.ensure_loaded()
-        req_id = f"plan-{uuid.uuid4().hex[:12]}"
+        job_id = req_id or f"plan-{uuid.uuid4().hex[:12]}"
         used_seed = int(seed) if seed is not None and int(seed) >= 0 else random.randint(1, 2**31 - 1)
         t0 = time.perf_counter()
         abc_sampling = self._sampling_overrides(temperature=temperature, top_p=top_p, base_min_tokens=32)
-        with self._lock:
-            logger.info("[%s] 开始乐谱规划 cot=%s seed=%d", req_id, cot, used_seed)
+        stage_ref = ["abc"]
+        self._acquire_lock_cancellable(cancelled)
+        try:
+            self._wait_for_video_idle(job_id, "plan", cancelled, on_progress)
+            snap = self._set_job_state(
+                id=job_id, kind="plan", stage="abc",
+                abc_tokens=0, semantic_tokens=0,
+                npu7_active=True, waiting_for_video=False,
+                started_at=time.time(),
+            )
+            self._emit_progress(on_progress, snap)
+            logger.info("[%s] 开始乐谱规划 cot=%s seed=%d", job_id, cot, used_seed)
             from yue2.protocol import SongRequest
             request = SongRequest(
                 style=style, lyrics=lyrics, cot=cot, seed=used_seed,
-                cfg_scale=cfg_scale, id=req_id,
+                cfg_scale=cfg_scale, id=job_id,
             )
             counter = {"n": 0}
 
             def on_tok(phase: str, _tok: int) -> None:
                 counter["n"] += 1
+                if counter["n"] % 25 == 0:
+                    self._emit_progress(on_progress, self._set_job_state(abc_tokens=counter["n"]))
                 if counter["n"] % 150 == 0:
-                    logger.info("[%s] %s 已生成 %d tokens", req_id, phase, counter["n"])
+                    logger.info("[%s] %s 已生成 %d tokens", job_id, phase, counter["n"])
 
-            plan_obj = self._pipe.plan(request=request, abc_sampling=abc_sampling, on_token=on_tok)
+            plan_obj = self._pipe.plan(
+                request=request, abc_sampling=abc_sampling, cancelled=cancelled, on_token=on_tok,
+            )
+        except InterruptedError as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            logger.warning("[%s] 任务已中止 stage=%s elapsed=%dms (%s)", job_id, stage_ref[0], elapsed_ms, exc)
+            raise GenerationCancelledError(str(exc) or "乐谱规划已中止") from exc
+        finally:
+            self._set_job_state(npu7_active=False, waiting_for_video=False, clear_job=True)
             _empty_device_cache(self.device_str)
+            self._lock.release()
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         abc_text = plan_obj.abc or ""
-        logger.info("[%s] 乐谱规划完成 abc_len=%d elapsed=%dms", req_id, len(abc_text), elapsed_ms)
-        return PlanResult(id=req_id, abc=abc_text, cot=cot, elapsed_ms=elapsed_ms)
+        logger.info("[%s] 乐谱规划完成 abc_len=%d elapsed=%dms", job_id, len(abc_text), elapsed_ms)
+        return PlanResult(id=job_id, abc=abc_text, cot=cot, elapsed_ms=elapsed_ms)
 
-    def transcribe(self, audio_path: str, *, melody_only: bool = False) -> TranscribeResult:
+    def transcribe(
+        self,
+        audio_path: str,
+        *,
+        melody_only: bool = False,
+        cancelled: Optional[Callable[[], bool]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        req_id: Optional[str] = None,
+    ) -> TranscribeResult:
         """使用 SheetSage2 对上传音频提取 ABC 乐谱、曲速与调性。"""
+        self._check_cancelled(cancelled, "音频转谱在初始化前已取消")
         self.ensure_loaded()
-        req_id = f"tr-{uuid.uuid4().hex[:12]}"
+        job_id = req_id or f"tr-{uuid.uuid4().hex[:12]}"
         t0 = time.perf_counter()
-        with self._lock:
-            logger.info("[%s] 开始 SheetSage2 音频转谱 file=%s melody_only=%s", req_id, audio_path, melody_only)
+        self._acquire_lock_cancellable(cancelled)
+        try:
+            self._wait_for_video_idle(job_id, "transcribe", cancelled, on_progress)
+            self._check_cancelled(cancelled, "音频转谱在开始前已取消")
+            snap = self._set_job_state(
+                id=job_id, kind="transcribe", stage="transcribe",
+                abc_tokens=0, semantic_tokens=0,
+                npu7_active=True, waiting_for_video=False,
+                started_at=time.time(),
+            )
+            self._emit_progress(on_progress, snap)
+            logger.info("[%s] 开始 SheetSage2 音频转谱 file=%s melody_only=%s", job_id, audio_path, melody_only)
             result = self._sheetsage.transcribe(
                 audio_path,
                 output_dir=None,
                 dtype="fp32",
                 melody_only=melody_only,
             )
+            self._check_cancelled(cancelled, "音频转谱在返回前已取消")
+        except InterruptedError as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            logger.warning("[%s] 任务已中止 stage=transcribe elapsed=%dms (%s)", job_id, elapsed_ms, exc)
+            raise GenerationCancelledError(str(exc) or "音频转谱已中止") from exc
+        finally:
+            self._set_job_state(npu7_active=False, waiting_for_video=False, clear_job=True)
             _empty_device_cache(self.device_str)
+            self._lock.release()
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         abc_text = (result.get("abc") or "").strip()
         if not abc_text:
@@ -477,10 +739,10 @@ class MusicEngine:
         tempo, key = extract_abc_metadata(abc_text, result.get("labs"))
         logger.info(
             "[%s] SheetSage2 转谱完成 duration=%.2fs tempo=%s key=%s elapsed=%dms",
-            req_id, duration_s, tempo, key, elapsed_ms,
+            job_id, duration_s, tempo, key, elapsed_ms,
         )
         return TranscribeResult(
-            id=req_id, abc=abc_text, duration_s=duration_s,
+            id=job_id, abc=abc_text, duration_s=duration_s,
             tempo=tempo, key=key, elapsed_ms=elapsed_ms,
         )
 
@@ -496,10 +758,14 @@ class MusicEngine:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         max_new_tokens: Optional[int] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        req_id: Optional[str] = None,
     ) -> GenerationResult:
         """执行完整全曲推理（ABC 规划/外置乐谱 -> Semantic -> NAR -> 48kHz VAE 解码）。"""
+        self._check_cancelled(cancelled, "音乐生成在初始化前已取消")
         self.ensure_loaded()
-        req_id = f"song-{uuid.uuid4().hex[:12]}"
+        job_id = req_id or f"song-{uuid.uuid4().hex[:12]}"
         used_seed = int(seed) if seed is not None and int(seed) >= 0 else random.randint(1, 2**31 - 1)
         clean_abc = abc.strip() if isinstance(abc, str) and abc.strip() else None
         if clean_abc is not None and cot == "off":
@@ -508,43 +774,81 @@ class MusicEngine:
             temperature=temperature, top_p=top_p, max_new_tokens=max_new_tokens, base_min_tokens=200
         )
         t0 = time.perf_counter()
-        with self._lock:
+        stage_ref = ["abc"]
+        self._acquire_lock_cancellable(cancelled)
+        try:
+            self._wait_for_video_idle(job_id, "generate", cancelled, on_progress)
+            self._check_cancelled(cancelled, "音乐生成在开始前已取消")
+            init_stage = "semantic" if (clean_abc is not None or cot == "off") else "abc"
+            stage_ref[0] = init_stage
+            snap = self._set_job_state(
+                id=job_id, kind="generate", stage=init_stage,
+                abc_tokens=0, semantic_tokens=0,
+                npu7_active=True, waiting_for_video=False,
+                started_at=time.time(),
+            )
+            self._emit_progress(on_progress, snap)
             logger.info(
                 "[%s] 开始音乐生成 cot=%s seed=%d has_abc=%s max_new_tokens=%s",
-                req_id, cot, used_seed, bool(clean_abc), max_new_tokens,
+                job_id, cot, used_seed, bool(clean_abc), max_new_tokens,
             )
             from yue2.protocol import SongRequest
             request = SongRequest(
                 style=style, lyrics=lyrics, cot=cot, seed=used_seed,
-                abc=clean_abc, cfg_scale=cfg_scale, id=req_id,
+                abc=clean_abc, cfg_scale=cfg_scale, id=job_id,
             )
             counter = {"abc": 0, "semantic": 0}
 
             def on_tok(phase: str, _tok: int) -> None:
                 counter[phase] = counter.get(phase, 0) + 1
+                if counter[phase] % 25 == 0:
+                    key = "abc_tokens" if phase == "abc" else "semantic_tokens"
+                    self._emit_progress(on_progress, self._set_job_state(stage=phase, **{key: counter[phase]}))
                 if counter[phase] % 250 == 0:
-                    logger.info("[%s] 阶段=%s 已生成 %d tokens", req_id, phase, counter[phase])
+                    logger.info("[%s] 阶段=%s 已生成 %d tokens", job_id, phase, counter[phase])
 
-            plan_obj = self._pipe.plan(request=request, on_token=on_tok)
-            logger.info("[%s] Stage1 ABC 完成 (%d tokens), 开始 Stage2 Semantic...", req_id, len(plan_obj.abc_ids))
+            plan_obj = self._pipe.plan(request=request, cancelled=cancelled, on_token=on_tok)
+            logger.info("[%s] Stage1 ABC 完成 (%d tokens), 开始 Stage2 Semantic...", job_id, len(plan_obj.abc_ids))
+            stage_ref[0] = "semantic"
+            self._emit_progress(
+                on_progress,
+                self._set_job_state(stage="semantic", abc_tokens=len(plan_obj.abc_ids)),
+            )
             if semantic_sampling and "max_tokens" in semantic_sampling:
                 from yue2.protocol import CONTEXT
                 budget = max(1, CONTEXT - len(plan_obj.prefix))
                 if semantic_sampling["max_tokens"] > budget:
                     semantic_sampling["max_tokens"] = budget
                     semantic_sampling["min_tokens"] = min(semantic_sampling.get("min_tokens", 200), budget)
-            semantic = self._pipe.generate_semantic(plan_obj, sampling=semantic_sampling, on_token=on_tok)
-            logger.info("[%s] Stage2 Semantic 完成 (%d tokens), 开始 Stage3 NAR...", req_id, len(semantic.tokens))
-            latents = self._pipe.synthesize(semantic)
-            logger.info("[%s] Stage3 NAR 完成 (shape=%s), 开始 Stage4 VAE 解码...", req_id, getattr(latents, "shape", None))
+            semantic = self._pipe.generate_semantic(
+                plan_obj, sampling=semantic_sampling, cancelled=cancelled, on_token=on_tok,
+            )
+            logger.info("[%s] Stage2 Semantic 完成 (%d tokens), 开始 Stage3 NAR...", job_id, len(semantic.tokens))
+            stage_ref[0] = "nar"
+            self._emit_progress(
+                on_progress,
+                self._set_job_state(stage="nar", semantic_tokens=len(semantic.tokens)),
+            )
+            latents = self._pipe.synthesize(semantic, cancelled=cancelled)
+            self._check_cancelled(cancelled, "音乐生成在 VAE 解码前已取消")
+            logger.info("[%s] Stage3 NAR 完成 (shape=%s), 开始 Stage4 VAE 解码...", job_id, getattr(latents, "shape", None))
+            stage_ref[0] = "vae"
+            self._emit_progress(on_progress, self._set_job_state(stage="vae"))
             audio = self._decode_resident(latents)
+        except InterruptedError as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            logger.warning("[%s] 任务已中止 stage=%s elapsed=%dms (%s)", job_id, stage_ref[0], elapsed_ms, exc)
+            raise GenerationCancelledError(str(exc) or "音乐生成已中止") from exc
+        finally:
+            self._set_job_state(npu7_active=False, waiting_for_video=False, clear_job=True)
             _empty_device_cache(self.device_str)
+            self._lock.release()
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         duration_s = round(float(len(audio) / 48000.0), 3)
         truncated = bool(plan_obj.truncated or semantic.truncated)
-        logger.info("[%s] 音乐生成完成 duration=%.2fs truncated=%s elapsed=%dms", req_id, duration_s, truncated, elapsed_ms)
+        logger.info("[%s] 音乐生成完成 duration=%.2fs truncated=%s elapsed=%dms", job_id, duration_s, truncated, elapsed_ms)
         return GenerationResult(
-            id=req_id,
+            id=job_id,
             audio=audio,
             sample_rate=48000,
             duration_s=duration_s,

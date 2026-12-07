@@ -13,7 +13,14 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 
 from asr import Cue, WordTiming, is_hallucination  # noqa: E402
-from lipsync import build_mel_chunks_and_vad, compute_wav2lip_mel  # noqa: E402
+from lipsync import (  # noqa: E402
+    _extract_aligned_square_face,
+    _is_frontal_face,
+    _make_mouth_mask_from_kps,
+    _singing_fade_weights,
+    build_mel_chunks_and_vad,
+    compute_wav2lip_mel,
+)
 from media_analyzer import (  # noqa: E402
     _read_jpeg_size,
     _select_frame_timestamps,
@@ -297,6 +304,40 @@ class TestMTVComposer(unittest.TestCase):
                 )
             self.assertEqual(meta["lipsync_frames"], 72)
             self.assertEqual(stages, ["ffmpeg:mtv_stitched.mp4", "lipsync:vocals.wav", "ffmpeg:out.mp4"])
+
+    def test_frontal_face_gate_and_mouth_mask(self):
+        box = np.array([110.0, 90.0, 190.0, 210.0], dtype=np.float32)
+        frontal_kps = np.array(
+            [[130.0, 130.0], [170.0, 130.0], [150.0, 155.0], [138.0, 180.0], [162.0, 180.0]],
+            dtype=np.float32,
+        )
+        self.assertTrue(_is_frontal_face(box, frontal_kps))
+
+        side_kps = frontal_kps.copy()
+        side_kps[2, 0] = 167.0
+        self.assertFalse(_is_frontal_face(box, side_kps))
+
+        tilted_kps = frontal_kps.copy()
+        tilted_kps[1] = [165.0, 150.0]
+        self.assertFalse(_is_frontal_face(box, tilted_kps))
+
+        img = np.full((220, 220, 3), 120, dtype=np.uint8)
+        sq, kps_rot, meta = _extract_aligned_square_face(img, box, frontal_kps)
+        side = meta[3]
+        self.assertEqual(sq.shape, (side, side, 3))
+        self.assertGreater(int(sq.min()), 100)
+        mask = _make_mouth_mask_from_kps(side, kps_rot, 1.0)
+        self.assertEqual(mask.shape, (side, side, 1))
+        eye_y = int(round(kps_rot[0, 1]))
+        self.assertAlmostEqual(float(mask[:eye_y, :, 0].max()), 0.0, places=5)
+        mcx = int(round(0.5 * (kps_rot[3, 0] + kps_rot[4, 0])))
+        mcy = int(round(0.5 * (kps_rot[3, 1] + kps_rot[4, 1])))
+        self.assertGreater(float(mask[mcy, mcx, 0]), 0.9)
+
+        w = _singing_fade_weights(np.array([False, True, True, True, True, True, False]))
+        self.assertAlmostEqual(float(w[1]), 0.35, places=3)
+        self.assertAlmostEqual(float(w[3]), 1.0, places=3)
+        self.assertAlmostEqual(float(w[5]), 0.35, places=3)
 
 
 if __name__ == "__main__":

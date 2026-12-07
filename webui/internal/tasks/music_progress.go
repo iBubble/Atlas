@@ -11,12 +11,13 @@ import (
 )
 
 var (
-	musicLogStartRe = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+开始音乐生成\b(.*)$`)
-	musicLogTokRe   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+阶段=(\w+)\s+已生成\s+(\d+)\s+tokens`)
-	musicLogSt1Re   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage1 ABC 完成 \((\d+) tokens\),\s*开始 Stage2 Semantic`)
-	musicLogSt2Re   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage2 Semantic 完成 \((\d+) tokens\),\s*开始 Stage3 NAR`)
-	musicLogSt3Re   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage3 NAR 完成 .*, 开始 Stage4 VAE 解码`)
-	musicLogDoneRe  = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+音乐生成完成\b`)
+	musicLogStartRe  = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+开始音乐生成\b(.*)$`)
+	musicLogWaitRe   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+检测到 NPU 7 正在执行 MiniMax-H3 视频任务`)
+	musicLogTokRe    = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+阶段=(\w+)\s+已生成\s+(\d+)\s+tokens`)
+	musicLogSt1Re    = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage1 ABC 完成 \((\d+) tokens\),\s*开始 Stage2 Semantic`)
+	musicLogSt2Re    = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage2 Semantic 完成 \((\d+) tokens\),\s*开始 Stage3 NAR`)
+	musicLogSt3Re    = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+Stage3 NAR 完成 .*, 开始 Stage4 VAE 解码`)
+	musicLogDoneRe   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+\]\s+\[INFO\]\s+\[([^\]]+)\]\s+音乐生成完成\b`)
 )
 
 type musicLogSample struct {
@@ -49,6 +50,16 @@ func parseLatestMusicLog(raw []byte) musicLogSample {
 	for _, ln := range lines {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {
+			continue
+		}
+		if m := musicLogWaitRe.FindStringSubmatch(ln); m != nil {
+			ts := parseMusicLogTimestamp(m[1])
+			cur = musicLogSample{
+				Found:      true,
+				ReqID:      m[2],
+				Stage:      "waiting_npu",
+				StageStart: ts,
+			}
 			continue
 		}
 		if m := musicLogStartRe.FindStringSubmatch(ln); m != nil {
@@ -319,6 +330,14 @@ func applyMusicRunningProgressLocked(t *Task, now time.Time, obs logObservation)
 	}
 
 	switch ms.Stage {
+	case "waiting_npu":
+		totalEst := estimateMusicTotalSec(t)
+		t.Stage = StageEncoding
+		t.StageLabel = "等待 NPU 7 视频任务完成（完成后全速启动）"
+		t.Progress = 6
+		t.ETASeconds = totalEst
+		t.ProgressDetail = "检测到 MiniMax-H3 视频任务正在占用 NPU 6–7，完成后将立即启动全速音乐推理…"
+
 	case "abc":
 		abcRate := 11.4
 		if ms.ABCTokens >= 250 && !ms.ABCStart.IsZero() && ms.ABCLast.After(ms.ABCStart) {
@@ -425,16 +444,20 @@ func applyMusicRunningProgressLocked(t *Task, now time.Time, obs logObservation)
 }
 
 func applyMusicQueueETAsLocked(allTasks map[string]*Task) {
-	var running *Task
+	var runningMusic *Task
+	var runningOtherNPU67 *Task
 	queued := make([]*Task, 0, 4)
 	for _, t := range allTasks {
-		if t.Kind != "music" {
+		if t.Kind == "music" {
+			if t.Status == StatusRunning {
+				runningMusic = t
+			} else if t.Status == StatusQueued {
+				queued = append(queued, t)
+			}
 			continue
 		}
-		if t.Status == StatusRunning {
-			running = t
-		} else if t.Status == StatusQueued {
-			queued = append(queued, t)
+		if (t.Kind == "video" || t.Kind == "recast" || t.Kind == "mtv") && t.Status == StatusRunning {
+			runningOtherNPU67 = t
 		}
 	}
 	if len(queued) == 0 {
@@ -448,18 +471,29 @@ func applyMusicQueueETAsLocked(allTasks map[string]*Task) {
 	})
 
 	aheadRem := 0
-	if running != nil {
-		if running.ETASeconds >= 0 {
-			aheadRem = running.ETASeconds
+	blockedByVideo := false
+	if runningMusic != nil {
+		if runningMusic.ETASeconds >= 0 {
+			aheadRem = runningMusic.ETASeconds
 		} else {
-			aheadRem = max(15, estimateMusicTotalSec(running)-running.ElapsedSeconds)
+			aheadRem = max(15, estimateMusicTotalSec(runningMusic)-runningMusic.ElapsedSeconds)
+		}
+	} else if runningOtherNPU67 != nil {
+		blockedByVideo = true
+		if runningOtherNPU67.ETASeconds >= 0 {
+			aheadRem = runningOtherNPU67.ETASeconds
+		} else {
+			aheadRem = 120
 		}
 	}
-	for _, q := range queued {
+	for idx, q := range queued {
 		waitSec := aheadRem
 		ownSec := estimateMusicTotalSec(q)
 		q.ETASeconds = waitSec + ownSec
-		if q.QueuePosition > 0 && waitSec > 0 {
+		if idx == 0 && blockedByVideo {
+			q.ProgressDetail = fmt.Sprintf("前方有音视频任务占用 NPU 6–7（约剩 %s），完成后自动开始",
+				formatChineseDuration(max(5, waitSec)))
+		} else if q.QueuePosition > 0 && waitSec > 0 {
 			q.ProgressDetail = fmt.Sprintf("前方第 %d 位 · 预计约 %s 后开始 · 总剩余约 %s",
 				q.QueuePosition, formatChineseDuration(waitSec), formatChineseDuration(q.ETASeconds))
 		} else {

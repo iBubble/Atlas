@@ -247,6 +247,7 @@ a.btn { text-decoration: none; }
 .api-method-get { background: rgba(16, 185, 129, 0.16); color: var(--ok); }
 .api-method-post { background: rgba(59, 130, 246, 0.18); color: var(--accent); }
 .api-method-put { background: rgba(245, 158, 11, 0.18); color: var(--warn); }
+.api-method-delete { background: rgba(239, 68, 68, 0.18); color: var(--err); }
 .api-route-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
 .api-route-desc { color: var(--text-muted); font-size: 12px; }
 

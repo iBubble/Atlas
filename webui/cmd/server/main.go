@@ -60,9 +60,9 @@ func main() {
 
 	authenticator := auth.New(cfg.AccessKey, cfg.SessionSecret, cfg.CookieSecure)
 	authenticator.SetKeyProvider(func() string { return keyStore.Get(keys.TargetWebUI) })
-	taskMgr := tasks.NewManager(map[string]int{"video": 1, "music": 1, "voiceclone": 1})
+	taskMgr := tasks.NewManager(map[string]int{"voiceclone": 1})
 	taskMgr.BindConcurrencyGroup("npu5", 1, "z_image", "qwen_edit", "image")
-	taskMgr.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv")
+	taskMgr.BindConcurrencyGroup("npu67", 1, "video", "recast", "mtv", "music")
 	taskMgr.SetLogsDir(cfg.LogsDir)
 	taskMgr.SetFileDeleter(store.Delete)
 
@@ -85,6 +85,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[FATAL] gateway init error: %v", err)
 	}
+	gateways.video.EnableNPU7MusicMutex(cfg.MusicBaseURL, filepath.Join(cfg.DataDir, "deferred_video_queue"))
 
 	subtitleClient := subtitle.NewClient(cfg.SubtitleBaseURL, cfg.SubtitleTimeout)
 	store.SetVideoThumbFunc(func(ctx context.Context, filename string) ([]byte, error) {
@@ -102,9 +103,11 @@ func main() {
 	videoProxy := proxy.NewVideoProxy(cfg.VideoBaseURL, cfg.TurboFL2VPath, cfg.TurboRef2VPath, cfg.MaxUploadBytes, cfg.VideoTaskTimeout, taskMgr, store)
 	videoProxy.SetPromptExpander(promptExpander)
 	videoProxy.SetSubtitleClient(subtitleClient)
+	videoProxy.SetMusicBaseURL(cfg.MusicBaseURL)
 	recastProxy := proxy.NewRecastProxy(cfg.VideoBaseURL, cfg.QwenEditBaseURL, cfg.TurboRef2VPath, cfg.MaxUploadBytes, cfg.VideoTaskTimeout, taskMgr, store)
 	recastProxy.SetPromptExpander(promptExpander)
 	recastProxy.SetSubtitleClient(subtitleClient)
+	recastProxy.SetMusicBaseURL(cfg.MusicBaseURL)
 	musicProxy := proxy.NewMusicProxy(cfg.MusicBaseURL, cfg.MaxUploadBytes, cfg.MusicTaskTimeout, taskMgr, store)
 	vcTimeout := cfg.MusicTaskTimeout
 	vcClient := voiceclone.NewClient(cfg.VoiceCloneBaseURL, vcTimeout)
@@ -117,6 +120,7 @@ func main() {
 	mtvProxy.SetPromptExpander(promptExpander)
 	mtvProxy.SetSubtitleClient(subtitleClient)
 	mtvProxy.SetVoiceCloneClient(vcClient)
+	mtvProxy.SetMusicBaseURL(cfg.MusicBaseURL)
 	musicProxy.SetMTVProxy(mtvProxy)
 	endpointsHandler := endpoints.NewHandler(cfg, checker, keyStore)
 	loraReg := loras.NewRegistry(cfg.LorasDir, cfg.TurboFL2VPath, cfg.TurboRef2VPath)
@@ -135,6 +139,7 @@ func main() {
 			{ID: "qwen_edit", Name: "Qwen-Image-Edit-2511", BaseURL: cfg.QwenEditBaseURL},
 			{ID: "image", Name: "MiniMax-H3-Image", BaseURL: cfg.ImageBaseURL},
 			{ID: "video", Name: "MiniMax-H3", BaseURL: cfg.VideoBaseURL},
+			{ID: "music", Name: "YuE2-3B", BaseURL: cfg.MusicBaseURL},
 		},
 	)
 

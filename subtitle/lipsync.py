@@ -189,8 +189,10 @@ def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thr: float = 0.4) -> L
     return keep
 
 
-def _detect_scrfd_face(sess: Any, rgb: np.ndarray, input_size: int = 640, score_thr: float = 0.45) -> Optional[np.ndarray]:
-    """用 SCRFD-2.5G 检测画面中面积最大的有效主唱人脸 [x1, y1, x2, y2]。"""
+def _detect_scrfd_face(
+    sess: Any, rgb: np.ndarray, input_size: int = 640, score_thr: float = 0.45
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """用 SCRFD-2.5G 检测画面中面积最大的有效主唱人脸 [x1, y1, x2, y2] 及 5 点关键点 [5, 2]。"""
     h, w = rgb.shape[:2]
     scale = min(input_size / max(w, 1), input_size / max(h, 1))
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
@@ -201,17 +203,16 @@ def _detect_scrfd_face(sess: Any, rgb: np.ndarray, input_size: int = 640, score_
 
     in_name = sess.get_inputs()[0].name
     outputs = sess.run(None, {in_name: blob})
-    all_boxes, all_scores = [], []
+    all_boxes, all_scores, all_kps = [], [], []
     for idx, stride in enumerate((8, 16, 32)):
         sc = outputs[idx].reshape(-1)
         bb = outputs[idx + 3].reshape(-1, 4) * float(stride)
+        kp_raw = outputs[idx + 6].reshape(-1, 10) * float(stride) if len(outputs) >= 9 else None
         fh, fw = input_size // stride, input_size // stride
         yv, xv = np.mgrid[:fh, :fw]
         centers = np.stack([xv, yv], axis=-1).reshape(-1, 2) * float(stride)
-        centers = np.repeat(centers, 2, axis=0)
-        if centers.shape[0] != sc.shape[0]:
-            n_anch = max(1, sc.shape[0] // max(1, fh * fw))
-            centers = np.repeat(np.stack([xv, yv], axis=-1).reshape(-1, 2) * float(stride), n_anch, axis=0)
+        n_anch = max(1, sc.shape[0] // max(1, fh * fw))
+        centers = np.repeat(centers, n_anch, axis=0)
         mask = sc >= score_thr
         if not np.any(mask):
             continue
@@ -222,82 +223,128 @@ def _detect_scrfd_face(sess: Any, rgb: np.ndarray, input_size: int = 640, score_
         y2 = np.clip((c_m[:, 1] + b_m[:, 3]) / scale, 0.0, float(h))
         all_boxes.append(np.stack([x1, y1, x2, y2], axis=1))
         all_scores.append(sc[mask])
+        if kp_raw is not None:
+            kp_m = kp_raw[mask]
+            kx = (c_m[:, 0:1] + kp_m[:, 0::2]) / scale
+            ky = (c_m[:, 1:2] + kp_m[:, 1::2]) / scale
+            all_kps.append(np.stack([kx, ky], axis=-1))
 
     if not all_boxes:
-        return None
+        return None, None
     boxes = np.concatenate(all_boxes, axis=0)
     scores = np.concatenate(all_scores, axis=0)
+    kps_all = np.concatenate(all_kps, axis=0) if all_kps else None
     keep = _nms_boxes(boxes, scores, 0.4)
-    best_box, best_area = None, 0.0
+    best_box, best_kps, best_area = None, None, 0.0
     for k in keep:
         b = boxes[k]
         bw, bh = float(b[2] - b[0]), float(b[3] - b[1])
         if bw >= 48.0 and bh >= 48.0 and (bw * bh) > best_area:
             best_area = bw * bh
             best_box = b.astype(np.float32)
-    return best_box
+            best_kps = kps_all[k].astype(np.float32) if kps_all is not None else None
+    return best_box, best_kps
 
 
-def _expand_face_box(box: np.ndarray, img_w: int, img_h: int) -> Optional[Tuple[int, int, int, int]]:
+def _is_frontal_face(box: Optional[np.ndarray], kps: Optional[np.ndarray]) -> bool:
+    """严格判定是否接近正脸且滚转角在安全范围内，拦截侧脸/大歪头以免 Wav2Lip 贴出畸形嘴。"""
+    if box is None or kps is None or kps.shape != (5, 2):
+        return False
+    le, re, nose, lm, rm = kps[0], kps[1], kps[2], kps[3], kps[4]
+    eye_dx = float(re[0] - le[0])
+    mouth_w = float(rm[0] - lm[0])
+    if eye_dx <= 6.0 or mouth_w <= 6.0:
+        return False
+    roll_deg = abs(math.degrees(math.atan2(float(re[1] - le[1]), eye_dx)))
+    if roll_deg > 22.0:
+        return False
+    eye_y = 0.5 * float(le[1] + re[1])
+    mouth_y = 0.5 * float(lm[1] + rm[1])
+    if not (eye_y < float(nose[1]) < mouth_y):
+        return False
+    yaw_eye = abs((float(nose[0]) - float(le[0])) / eye_dx - 0.5)
+    yaw_mouth = abs((float(nose[0]) - float(lm[0])) / mouth_w - 0.5)
+    if yaw_eye > 0.22 or yaw_mouth > 0.28:
+        return False
+    ratio = mouth_w / eye_dx
+    return 0.45 <= ratio <= 1.35
+
+
+def _extract_aligned_square_face(
+    rgb: np.ndarray, box: np.ndarray, kps: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int, float]]:
+    """以人脸框中心裁取正方形 ROI 并按双眼连线旋转校平，同步变换 5 点关键点坐标。"""
+    h, w = rgb.shape[:2]
     x1, y1, x2, y2 = [float(v) for v in box]
-    bw, bh = x2 - x1, y2 - y1
-    if bw < 32 or bh < 32:
-        return None
-    nx1 = max(0, int(round(x1 - 0.04 * bw)))
-    ny1 = max(0, int(round(y1 - 0.02 * bh)))
-    nx2 = min(img_w, int(round(x2 + 0.04 * bw)))
-    ny2 = min(img_h, int(round(y2 + 0.12 * bh)))
-    if (nx2 - nx1) < 32 or (ny2 - ny1) < 32:
-        return None
-    return nx1, ny1, nx2, ny2
+    cx, cy = int(round(0.5 * (x1 + x2))), int(round(0.5 * (y1 + y2)))
+    half = max(24, int(round(max(x2 - x1, y2 - y1) * 0.59)))
+    side = half * 2
+    gx0, gy0, gx1, gy1 = cx - half, cy - half, cx + half, cy + half
+    vx0, vy0, vx1, vy1 = max(0, gx0), max(0, gy0), min(w, gx1), min(h, gy1)
+    sub = rgb[vy0:vy1, vx0:vx1]
+    pad_l, pad_r = max(0, -gx0), max(0, gx1 - w)
+    pad_t, pad_b = max(0, -gy0), max(0, gy1 - h)
+    sq = np.pad(sub, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="edge") if (pad_l or pad_r or pad_t or pad_b) else sub.copy()
+
+    roll_deg = math.degrees(math.atan2(float(kps[1, 1] - kps[0, 1]), float(kps[1, 0] - kps[0, 0])))
+    if abs(roll_deg) >= 0.5:
+        sq = np.asarray(Image.fromarray(sq).rotate(roll_deg, resample=Image.BICUBIC), dtype=np.uint8)
+    rad = math.radians(roll_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    dx = kps[:, 0] - float(cx)
+    dy = kps[:, 1] - float(cy)
+    kps_rot = np.stack([half + dx * ca + dy * sa, half - dx * sa + dy * ca], axis=1).astype(np.float32)
+    return sq, kps_rot, (cx, cy, half, side, roll_deg)
 
 
-def _make_lower_face_mask(w: int, h: int) -> np.ndarray:
-    """生成聚焦下半脸口鼻与下颌区的椭圆高斯羽化蒙版 [h, w, 1]。"""
-    yy, xx = np.mgrid[:h, :w].astype(np.float32)
-    cx, cy = 0.5 * w, 0.70 * h
-    rx, ry = max(4.0, 0.38 * w), max(4.0, 0.25 * h)
-    dist = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
-    raw = (dist <= 1.0).astype(np.float32) * 255.0
-    # 强制上脸眼部上方及极边缘留白，避免遮挡眼睛或贴出硬边
-    raw[: max(1, int(0.42 * h)), :] = 0.0
-    pad_edge = max(2, int(0.06 * min(w, h)))
-    raw[:, :pad_edge] = 0.0
-    raw[:, max(0, w - pad_edge) :] = 0.0
-    raw[max(0, h - pad_edge) :, :] = 0.0
-    blur_r = max(3.0, 0.08 * min(w, h))
+def _make_mouth_mask_from_kps(side: int, kps_rot: np.ndarray, alpha_weight: float = 1.0) -> np.ndarray:
+    """以校平后双嘴角中点为圆心生成精细口周及下巴椭圆羽化蒙版，严禁波及鼻梁以上与面颊外缘。"""
+    _, _, nose, lm, rm = kps_rot
+    mouth_cx = 0.5 * float(lm[0] + rm[0])
+    mouth_cy = 0.5 * float(lm[1] + rm[1])
+    mouth_w = max(8.0, float(rm[0] - lm[0]))
+    nose_y = float(nose[1])
+    rx = max(10.0, mouth_w * 0.95)
+    ry = max(8.0, max(6.0, mouth_cy - nose_y) * 0.95)
+    yy, xx = np.mgrid[:side, :side].astype(np.float32)
+    raw = (((xx - mouth_cx) / rx) ** 2 + ((yy - mouth_cy) / ry) ** 2 <= 1.0).astype(np.float32) * 255.0
+    min_y = max(1, int(round(nose_y + 0.15 * max(2.0, mouth_cy - nose_y))))
+    raw[: min(side, min_y), :] = 0.0
+    pad = max(2, int(round(0.05 * side)))
+    raw[:, :pad] = 0.0
+    raw[:, max(0, side - pad) :] = 0.0
+    raw[max(0, side - pad) :, :] = 0.0
+    blur_r = max(2.2, 0.18 * min(rx, ry))
     mask_img = Image.fromarray(raw.astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(radius=blur_r))
-    return (np.asarray(mask_img, dtype=np.float32) / 255.0)[..., None]
+    w_scale = max(0.0, min(1.0, float(alpha_weight)))
+    return ((np.asarray(mask_img, dtype=np.float32) / 255.0) * w_scale)[..., None]
 
 
-def _blend_synced_mouth(orig_roi: np.ndarray, restored_roi: np.ndarray) -> np.ndarray:
-    """带外环肤色均衡的椭圆羽化融合，返回 uint8 RGB ROI。"""
-    h, w = orig_roi.shape[:2]
-    mask = _make_lower_face_mask(w, h)
-    ring = (mask[..., 0] > 0.01) & (mask[..., 0] < 0.15)
-    restored_f = restored_roi.astype(np.float32)
-    orig_f = orig_roi.astype(np.float32)
-    if np.count_nonzero(ring) >= 16:
-        shift = np.median(orig_f[ring] - restored_f[ring], axis=0)
-        shift = np.clip(shift, -15.0, 15.0)
+def _blend_synced_mouth(orig_sq: np.ndarray, restored_sq: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """按精细口周蒙版外环执行中值肤色均衡与羽化混合。"""
+    ring = (mask[..., 0] > 0.02) & (mask[..., 0] < 0.18)
+    restored_f = restored_sq.astype(np.float32)
+    orig_f = orig_sq.astype(np.float32)
+    if np.count_nonzero(ring) >= 12:
+        shift = np.clip(np.median(orig_f[ring] - restored_f[ring], axis=0), -15.0, 15.0)
         restored_f = np.clip(restored_f + shift[None, None, :], 0.0, 255.0)
-    blended = restored_f * mask + orig_f * (1.0 - mask)
-    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return np.clip(restored_f * mask + orig_f * (1.0 - mask), 0.0, 255.0).astype(np.uint8)
 
 
 def _infer_lip_batch(
     wav2lip_sess: Any,
     gfpgan_sess: Optional[Any],
-    rois_rgb: List[np.ndarray],
+    sqs_rgb: List[np.ndarray],
+    kps_rot_list: List[np.ndarray],
     mels: List[np.ndarray],
 ) -> List[np.ndarray]:
-    """批量运行 Wav2Lip-GAN-96 唇形同步 + GFPGAN-1.4 口鼻锐化恢复。"""
-    if not rois_rgb:
+    """等比正方形批量运行 Wav2Lip-GAN-96 唇形同步 + GFPGAN-1.4 (RGB) 口鼻细节恢复。"""
+    if not sqs_rgb:
         return []
-    n_batch = len(rois_rgb)
+    n_batch = len(sqs_rgb)
     bgr_96 = np.empty((n_batch, 96, 96, 3), dtype=np.float32)
-    for i, roi in enumerate(rois_rgb):
-        small_rgb = np.asarray(Image.fromarray(roi).resize((96, 96), Image.BILINEAR), dtype=np.float32)
+    for i, sq in enumerate(sqs_rgb):
+        small_rgb = np.asarray(Image.fromarray(sq).resize((96, 96), Image.BICUBIC), dtype=np.float32)
         bgr_96[i] = small_rgb[:, :, ::-1] / 255.0
 
     bgr_nchw = np.transpose(bgr_96, (0, 3, 1, 2))
@@ -309,22 +356,81 @@ def _infer_lip_batch(
     pred_nchw = wav2lip_sess.run(None, {"source": mel_tensor, "target": target_tensor})[0]
     pred_nhwc_rgb = np.clip(np.transpose(pred_nchw, (0, 2, 3, 1))[:, :, :, ::-1] * 255.0, 0.0, 255.0).astype(np.uint8)
 
-    out_rois: List[np.ndarray] = []
-    for i, orig_roi in enumerate(rois_rgb):
-        rh, rw = orig_roi.shape[:2]
-        lip_up = np.asarray(Image.fromarray(pred_nhwc_rgb[i]).resize((rw, rh), Image.BILINEAR), dtype=np.uint8)
-        pre_blend = _blend_synced_mouth(orig_roi, lip_up)
+    out_sqs: List[np.ndarray] = []
+    for i, (orig_sq, kps_rot) in enumerate(zip(sqs_rgb, kps_rot_list)):
+        side = orig_sq.shape[0]
+        mask = _make_mouth_mask_from_kps(side, kps_rot, 1.0)
+        lip_up = np.asarray(Image.fromarray(pred_nhwc_rgb[i]).resize((side, side), Image.BICUBIC), dtype=np.uint8)
+        pre_blend = _blend_synced_mouth(orig_sq, lip_up, mask)
         if gfpgan_sess is not None:
-            gf_in_img = np.asarray(Image.fromarray(pre_blend).resize((512, 512), Image.BILINEAR), dtype=np.float32)
-            gf_blob = np.transpose((gf_in_img / 255.0 - 0.5) / 0.5, (2, 0, 1))[None, ...].astype(np.float32)
+            gf_in = np.asarray(Image.fromarray(pre_blend).resize((512, 512), Image.BICUBIC), dtype=np.float32)
+            gf_blob = np.transpose((gf_in / 255.0 - 0.5) / 0.5, (2, 0, 1))[None, ...].astype(np.float32)
             gf_out = gfpgan_sess.run(None, {"input": gf_blob})[0][0]
             gf_rgb = np.clip((np.transpose(gf_out, (1, 2, 0)) * 0.5 + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
-            gf_roi = np.asarray(Image.fromarray(gf_rgb).resize((rw, rh), Image.BILINEAR), dtype=np.uint8)
-            final_roi = _blend_synced_mouth(orig_roi, gf_roi)
+            gf_sq = np.asarray(Image.fromarray(gf_rgb).resize((side, side), Image.BICUBIC), dtype=np.uint8)
+            out_sqs.append(_blend_synced_mouth(orig_sq, gf_sq, mask))
         else:
-            final_roi = pre_blend
-        out_rois.append(final_roi)
-    return out_rois
+            out_sqs.append(pre_blend)
+    return out_sqs
+
+
+def _singing_fade_weights(active: np.ndarray) -> np.ndarray:
+    """为每个连续歌唱窗口的首尾 2 帧生成 0.35 -> 0.70 -> 1.0 平滑淡入淡出权重。"""
+    n = active.size
+    weights = active.astype(np.float32)
+    i = 0
+    while i < n:
+        if not active[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and active[j + 1]:
+            j += 1
+        seg_len = j - i + 1
+        if seg_len >= 4:
+            weights[i] = 0.35
+            weights[i + 1] = 0.70
+            weights[j - 1] = min(weights[j - 1], 0.70)
+            weights[j] = min(weights[j], 0.35)
+        elif seg_len == 3:
+            weights[i], weights[i + 1], weights[j] = 0.45, 0.90, 0.45
+        elif seg_len == 2:
+            weights[i], weights[j] = 0.50, 0.50
+        else:
+            weights[i] = 0.45
+        i = j + 1
+    return weights
+
+
+def _paste_aligned_mouth(
+    frame_rgb: np.ndarray,
+    restored_sq: np.ndarray,
+    kps_rot: np.ndarray,
+    patch_meta: Tuple[int, int, int, int, float],
+    alpha_weight: float,
+) -> None:
+    """将校平后的口周同步结果逆旋转回原角度，按口周局部羽化蒙版无痕贴回原帧。"""
+    cx, cy, half, side, roll_deg = patch_meta
+    h, w = frame_rgb.shape[:2]
+    mask_sq = _make_mouth_mask_from_kps(side, kps_rot, alpha_weight)[..., 0]
+    if abs(roll_deg) >= 0.5:
+        r_unrot = np.asarray(Image.fromarray(restored_sq).rotate(-roll_deg, resample=Image.BICUBIC), dtype=np.float32)
+        m_u8 = np.clip(mask_sq * 255.0, 0.0, 255.0).astype(np.uint8)
+        m_unrot = np.asarray(Image.fromarray(m_u8, mode="L").rotate(-roll_deg, resample=Image.BILINEAR), dtype=np.float32) / 255.0
+    else:
+        r_unrot = restored_sq.astype(np.float32)
+        m_unrot = mask_sq
+
+    gx0, gy0, gx1, gy1 = cx - half, cy - half, cx + half, cy + half
+    vx0, vy0, vx1, vy1 = max(0, gx0), max(0, gy0), min(w, gx1), min(h, gy1)
+    if vx1 <= vx0 or vy1 <= vy0:
+        return
+    px0, py0 = vx0 - gx0, vy0 - gy0
+    px1, py1 = px0 + (vx1 - vx0), py0 + (vy1 - vy0)
+    m_crop = m_unrot[py0:py1, px0:px1, None]
+    r_crop = r_unrot[py0:py1, px0:px1]
+    orig_crop = frame_rgb[vy0:vy1, vx0:vx1].astype(np.float32)
+    frame_rgb[vy0:vy1, vx0:vx1] = np.clip(orig_crop * (1.0 - m_crop) + r_crop * m_crop, 0.0, 255.0).astype(np.uint8)
 
 
 class LipSyncEngine:
@@ -367,7 +473,7 @@ class LipSyncEngine:
     def sync_video(
         self, video_path: str, audio_path: str, output_mp4: str, work_dir: str, ffmpeg_bin: str = "ffmpeg"
     ) -> Dict[str, int]:
-        """按音轨人声对无声视频流执行切镜感知追踪与逐帧口型对齐，写出无声视频 MP4。"""
+        """按音轨人声对无声视频流执行切镜与正面门控追踪+校平对齐口型同步，写出无声 MP4。"""
         import av
 
         t0 = time.perf_counter()
@@ -385,6 +491,7 @@ class LipSyncEngine:
         dur_s = float(v_stream.duration * v_stream.time_base) if (v_stream.duration and v_stream.time_base) else 0.0
         est_frames = max(int(v_stream.frames or 0), int(math.ceil(max(dur_s, wav.size / _SR) * fps)) + 16, 1)
         mel_chunks, singing_mask = build_mel_chunks_and_vad(wav, mel, fps, est_frames)
+        fade_weights = _singing_fade_weights(singing_mask)
 
         cmd = [
             ffmpeg_bin, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{fps:.6f}",
@@ -392,22 +499,23 @@ class LipSyncEngine:
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         synced_frames, detected_faces, total_frames = 0, 0, 0
-        ema_box: Optional[np.ndarray] = None
-        prev_gray: Optional[np.ndarray] = None
-        pending: List[Tuple[np.ndarray, Optional[Tuple[int, int, int, int]], Optional[np.ndarray]]] = []
+        prev_box: Optional[np.ndarray] = None
+        prev_kps: Optional[np.ndarray] = None
+        pending: List[Tuple[np.ndarray, Any]] = []
 
         def flush_batch() -> None:
             nonlocal synced_frames
-            sync_indices = [k for k, (_, bx, _) in enumerate(pending) if bx is not None]
+            sync_indices = [k for k, (_, item) in enumerate(pending) if item is not None]
             if sync_indices:
-                rois = [pending[k][0][pending[k][1][1] : pending[k][1][3], pending[k][1][0] : pending[k][1][2]] for k in sync_indices]
-                mels = [pending[k][2] for k in sync_indices]
-                out_rois = _infer_lip_batch(self._lip_sess, self._gf_sess, rois, mels)
-                for k, new_roi in zip(sync_indices, out_rois):
-                    fr, bx, _ = pending[k]
-                    fr[bx[1] : bx[3], bx[0] : bx[2]] = new_roi
+                sqs = [pending[k][1][0] for k in sync_indices]
+                kps_list = [pending[k][1][1] for k in sync_indices]
+                mels = [pending[k][1][4] for k in sync_indices]
+                out_sqs = _infer_lip_batch(self._lip_sess, self._gf_sess, sqs, kps_list, mels)
+                for k, restored_sq in zip(sync_indices, out_sqs):
+                    fr, (_, kps_rot, patch_meta, alpha_w, _) = pending[k]
+                    _paste_aligned_mouth(fr, restored_sq, kps_rot, patch_meta, alpha_w)
                     synced_frames += 1
-            for fr, _, _ in pending:
+            for fr, _ in pending:
                 proc.stdin.write(fr.tobytes())
             pending.clear()
 
@@ -416,24 +524,47 @@ class LipSyncEngine:
                 rgb = frame.to_ndarray(format="rgb24").copy()
                 total_frames += 1
                 gray = np.asarray(Image.fromarray(rgb).convert("L").resize((64, 36), Image.BILINEAR), dtype=np.float32)
-                scene_cut = prev_gray is not None and float(np.mean(np.abs(gray - prev_gray))) > 28.0
-                prev_gray = gray
+                if idx == 0:
+                    prev_gray = gray
+                    scene_cut = False
+                else:
+                    scene_cut = float(np.mean(np.abs(gray - prev_gray))) > 28.0
+                    prev_gray = gray
                 if scene_cut:
-                    ema_box = None
+                    prev_box, prev_kps = None, None
 
-                is_sing = singing_mask[min(idx, singing_mask.size - 1)]
-                if is_sing and (scene_cut or ema_box is None or idx % 3 == 0):
-                    det = _detect_scrfd_face(self._det_sess, rgb)
-                    if det is not None:
+                m_idx = min(idx, singing_mask.size - 1)
+                is_sing = bool(singing_mask[m_idx])
+                alpha_w = float(fade_weights[m_idx])
+                sync_item = None
+                if is_sing and alpha_w > 0.01:
+                    det_box, det_kps = _detect_scrfd_face(self._det_sess, rgb)
+                    if det_box is not None:
                         detected_faces += 1
-                        ema_box = det if (ema_box is None or _box_iou(det, ema_box) < 0.25) else (0.55 * det + 0.45 * ema_box)
-                    elif idx % 3 == 0:
-                        ema_box = None
+                    if _is_frontal_face(det_box, det_kps):
+                        if prev_box is not None and prev_kps is not None:
+                            dist = math.hypot(
+                                0.5 * float(det_box[0] + det_box[2] - prev_box[0] - prev_box[2]),
+                                0.5 * float(det_box[1] + det_box[3] - prev_box[1] - prev_box[3]),
+                            )
+                            if dist < 4.0 and _box_iou(det_box, prev_box) >= 0.5:
+                                cur_box = 0.82 * det_box + 0.18 * prev_box
+                                cur_kps = 0.82 * det_kps + 0.18 * prev_kps
+                            else:
+                                cur_box, cur_kps = det_box, det_kps
+                        else:
+                            cur_box, cur_kps = det_box, det_kps
+                        prev_box, prev_kps = cur_box, cur_kps
+                        sq, kps_rot, patch_meta = _extract_aligned_square_face(rgb, cur_box, cur_kps)
+                        mel_sl = mel_chunks[min(idx, len(mel_chunks) - 1)]
+                        sync_item = (sq, kps_rot, patch_meta, alpha_w, mel_sl)
+                    else:
+                        prev_box, prev_kps = None, None
+                else:
+                    prev_box, prev_kps = None, None
 
-                exp_box = _expand_face_box(ema_box, w, h) if (is_sing and ema_box is not None) else None
-                mel_sl = mel_chunks[min(idx, len(mel_chunks) - 1)] if exp_box is not None else None
-                pending.append((rgb, exp_box, mel_sl))
-                if sum(1 for _, bx, _ in pending if bx is not None) >= 16 or len(pending) >= 48:
+                pending.append((rgb, sync_item))
+                if sum(1 for _, it in pending if it is not None) >= 16 or len(pending) >= 48:
                     flush_batch()
             flush_batch()
             proc.stdin.close()

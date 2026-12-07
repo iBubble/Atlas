@@ -167,6 +167,14 @@ func (p *MTVProxy) execute(ctx context.Context, in mtvJobInput, params map[strin
 			fmt.Sprintf("MiniMax-H3 正在渲染 MTV %s（%d / %d 镜 · %s）", secNote, i+1, clipCount, strings.ToUpper(in.VideoMode)),
 			fmt.Sprintf("正在生成 %.0fs %s 视频片段 · 预计剩余 %s", segDur, in.AspectRatio, formatSimpleDur(remETA)),
 			pct, remETA)
+		if err := waitForMusicNPU7Idle(ctx, p.client, p.musicBaseURL, func() {
+			p.tasks.SetCustomStageWithETA(taskID, "waiting_npu",
+				fmt.Sprintf("等待 NPU 7 外部音乐任务释放后渲染第 %d/%d 镜", i+1, clipCount),
+				"检测到开放 API 音乐创作正在占用 NPU 7，完成后将立即恢复 MTV 渲染…",
+				pct, remETA)
+		}); err != nil {
+			return nil, err
+		}
 		stopWatcher := p.startMTVClipProgressWatcher(ctx, taskID, in, secNote, segDur, i, clipCount, perClipSec)
 		mp4, callErr := p.callMiniMaxH3Clip(ctx, in, seg.Prompt, segDur, perClipRefs[i], i)
 		stopWatcher()

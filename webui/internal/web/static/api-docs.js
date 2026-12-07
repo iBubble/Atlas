@@ -4,7 +4,7 @@
   const API_TABS = [
     { id: "llm", title: "多模态对话", sub: "Qwen3.8-27B", modelIds: ["llm"], includeProxy: false },
     { id: "image", title: "图像模型", sub: "文生图 · 图生图 · 4K 精绘", modelIds: ["t2i", "i2i", "image"], includeProxy: false },
-    { id: "music", title: "音乐创作（YuE2-3B）", sub: "全曲生成 · ABC 乐谱 · SheetSage2 转谱", modelIds: ["music"], includeProxy: false },
+    { id: "music", title: "音乐创作（YuE2-3B）", sub: "异步/同步全曲 · 队列状态 · ABC/转谱", modelIds: ["music"], includeProxy: false },
     { id: "video", title: "音视频与统一代理", sub: "MiniMax-H3 · WebUI 代理", modelIds: ["video"], includeProxy: true },
   ];
 
@@ -228,29 +228,54 @@ curl -sS ${gwURL}/images/edits \\
 
     if (model.id === "music") {
       if (lang === "python") {
-        return `import base64, requests
+        return `import base64, time, requests
 
 base = "${gwURL}"
 headers = {"Authorization": "Bearer ${keyVal}"}
 
-# 1. 原创歌曲生成（POST /v1/music/generations）
-resp = requests.post(
-    f"{base}/generations",
+# 0. 状态探活与 NPU 7 视频占用检测（毫秒级返回）
+print(requests.get(f"{base}/status", headers=headers, timeout=10).json())
+
+# 1. 异步三步流创作全曲（推荐公网使用，彻底免除 180s 超时）
+job = requests.post(
+    f"{base}/tasks",
     headers=headers,
     json={
         "model": "${modelId}",
         "style": "cinematic mandopop ballad, warm piano and strings, expressive female vocal, 86 bpm",
         "lyrics": "[verse]\\n微风拂过夜色中的海港\\n[chorus]\\n星光落在你眼眸里闪亮",
         "cot": "full",
+        "response_format": "flac",
+    },
+    timeout=30,
+).json()
+while job["status"] in ("queued", "running"):
+    time.sleep(5)
+    job = requests.get(f"{base}/tasks/{job['id']}", headers=headers, timeout=15).json()
+assert job["status"] == "completed", job.get("error")
+audio = requests.get(f"{base}/tasks/{job['id']}/content", headers=headers, timeout=120)
+audio.raise_for_status()
+open("yue2_song.flac", "wb").write(audio.content)
+
+# 2. 同步短烟测示例（关闭 CoT 与 CFG 双分支，约 25-35s 完成）
+resp = requests.post(
+    f"{base}/generations",
+    headers=headers,
+    json={
+        "model": "${modelId}",
+        "style": "upbeat synthwave pop, instrumental",
+        "lyrics": "",
+        "cot": "off",
+        "cfg_scale": 1.0,
+        "max_new_tokens": 200,
         "response_format": "json",
     },
-    timeout=1800,
+    timeout=300,
 )
 resp.raise_for_status()
-data = resp.json()
-open("yue2_song.flac", "wb").write(base64.b64decode(data["audio_b64"]))
+open("yue2_probe.flac", "wb").write(base64.b64decode(resp.json()["audio_b64"]))
 
-# 2. 先生成可编辑 ABC 乐谱（POST /v1/music/plan）
+# 3. 仅生成可编辑 ABC 乐谱（POST /v1/music/plan）
 plan = requests.post(
     f"{base}/plan",
     headers=headers,
@@ -259,12 +284,12 @@ plan = requests.post(
 ).json()
 print("ABC 乐谱:\\n", plan["abc"])
 
-# 3. SheetSage2 上传音频转谱（POST /v1/music/transcribe）
+# 4. SheetSage2 上传音频转谱（POST /v1/music/transcribe）
 with open("reference.mp3", "rb") as f:
     tr = requests.post(f"{base}/transcribe", headers=headers, files={"audio": ("reference.mp3", f, "audio/mpeg")}, timeout=300).json()
 print("识别曲速/调性:", tr.get("tempo"), tr.get("key"))
 
-# 4. OpenAI Audio 兼容接口（POST /v1/music/audio/speech）
+# 5. OpenAI Audio 兼容接口（POST /v1/music/audio/speech）
 speech = requests.post(
     f"{base}/audio/speech",
     headers=headers,
@@ -272,32 +297,41 @@ speech = requests.post(
     timeout=1800,
 )
 speech.raise_for_status()
-open("yue2_speech.mp3", "wb").write(speech.content)`;
+open("yue2_speech.mp3", "wb").write(speech.content)
+
+# 6. 取消排队或运行中异步任务（DELETE /v1/music/tasks/{id}）
+# requests.delete(f"{base}/tasks/{job['id']}", headers=headers, timeout=10)`;
       }
-      return `# 1. 生成全曲（直接流式输出 48kHz FLAC，支持 response_format=json|flac|wav|mp3）
+      return `# 0. 查询状态与排队（探活推荐，毫秒级返回）
+curl -sS ${gwURL}/status -H "Authorization: Bearer ${keyVal}"
+
+# 1. 异步三步流（推荐公网使用：提交 -> 轮询 -> 下载）
+TASK_ID=$(curl -sS -X POST ${gwURL}/tasks \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyVal}" \\
+  -d '{"model":"${modelId}","style":"cinematic mandopop ballad, warm piano","lyrics":"[chorus]\\n星光落在你眼眸里闪亮","response_format":"flac"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -sS ${gwURL}/tasks/$TASK_ID -H "Authorization: Bearer ${keyVal}"
+curl -sS ${gwURL}/tasks/$TASK_ID/content -H "Authorization: Bearer ${keyVal}" -o yue2_song.flac
+# 如需取消或删除该异步任务：curl -sS -X DELETE ${gwURL}/tasks/$TASK_ID -H "Authorization: Bearer ${keyVal}"
+
+# 2. 同步短生成探针（显式限长并关闭 CoT / 双分支 CFG）
 curl -sS -X POST ${gwURL}/generations \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyVal}" \\
-  -d '{
-    "model": "${modelId}",
-    "style": "cinematic mandopop ballad, warm piano and strings, expressive female vocal",
-    "lyrics": "[verse]\\n微风拂过夜色中的海港\\n[chorus]\\n星光落在你眼眸里闪亮",
-    "cot": "full",
-    "response_format": "flac"
-  }' -o yue2_song.flac
+  -d '{"model":"${modelId}","style":"upbeat synthwave pop, instrumental","lyrics":"","cot":"off","cfg_scale":1.0,"max_new_tokens":200,"response_format":"wav"}' -o yue2_probe.wav
 
-# 2. 两步作曲：仅生成可编辑 ABC 乐谱
+# 3. 两步作曲：仅生成可编辑 ABC 乐谱
 curl -sS -X POST ${gwURL}/plan \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyVal}" \\
   -d '{"style":"indie folk acoustic guitar","lyrics":"[verse]\\n清晨阳光洒满窗台","cot":"full"}'
 
-# 3. SheetSage2 上传参考音频自动转谱（支持 mp3/wav/flac/m4a）
+# 4. SheetSage2 上传参考音频自动转谱（支持 mp3/wav/flac/m4a）
 curl -sS -X POST ${gwURL}/transcribe \\
   -H "Authorization: Bearer ${keyVal}" \\
   -F "audio=@reference.mp3"
 
-# 4. OpenAI Audio 兼容接口（input=歌词，instructions=风格）
+# 5. OpenAI Audio 兼容接口（POST /v1/music/audio/speech）
 curl -sS -X POST ${gwURL}/audio/speech \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyVal}" \\
@@ -380,7 +414,7 @@ curl -sS ${origin}/api/endpoints -H "X-Access-Key: ${keyVal}"`;
   function renderRoutes(routes) {
     return (routes || []).map(r => {
       const m = String(r.method || "GET").toUpperCase();
-      const cls = m === "POST" ? "api-method-post" : (m === "PUT" ? "api-method-put" : "api-method-get");
+      const cls = m === "POST" ? "api-method-post" : (m === "PUT" ? "api-method-put" : (m === "DELETE" ? "api-method-delete" : "api-method-get"));
       return `<div class="api-route-row">
         <span class="api-method ${cls}">${esc(m)}</span>
         <span class="api-route-path">${esc(r.path)}</span>

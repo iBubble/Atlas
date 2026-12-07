@@ -54,6 +54,7 @@ type videoJobInput struct {
 // VideoProxy 通过上游原生异步接口 /v1/videos（必要时回退 /v1/videos/sync）处理 MiniMax-H3 音视频生成。
 type VideoProxy struct {
 	baseURL        string
+	musicBaseURL   string
 	turboFL2VPath  string
 	turboRef2VPath string
 	maxBytes       int64
@@ -99,6 +100,11 @@ func (p *VideoProxy) SetVoiceCloneClient(c *voiceclone.Client) {
 // SetLoraRegistry 挂载动态 LoRA 注册中心。
 func (p *VideoProxy) SetLoraRegistry(r *loras.Registry) {
 	p.loras.Store(r)
+}
+
+// SetMusicBaseURL 绑定 YuE2 音乐服务地址，用于在提交视频前避让外部音乐任务对 NPU 7 的占用。
+func (p *VideoProxy) SetMusicBaseURL(u string) {
+	p.musicBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
 }
 
 // HandleSubmit 接收 POST /api/videos/tasks 并将任务加入后台异步队列。

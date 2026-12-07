@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
@@ -40,6 +41,9 @@ func probeOneMetric(ctx context.Context, client *http.Client, ep Endpoint) Engin
 	if base == "" {
 		return m
 	}
+	if ep.ID == "music" {
+		return probeMusicStatusMetric(ctx, client, base)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/metrics", nil)
@@ -59,6 +63,41 @@ func probeOneMetric(ctx context.Context, client *http.Client, ep Endpoint) Engin
 		return m
 	}
 	return parsePrometheusMetrics(ep.ID, string(raw))
+}
+
+func probeMusicStatusMetric(ctx context.Context, client *http.Client, base string) EngineMetric {
+	m := EngineMetric{ID: "music"}
+	reqCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/v1/status", nil)
+	if err != nil {
+		return m
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return m
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return m
+	}
+	var st struct {
+		OK           bool `json:"ok"`
+		Busy         bool `json:"busy"`
+		NPU7Active   bool `json:"npu7_active"`
+		RunningCount int  `json:"running_count"`
+		QueuedCount  int  `json:"queued_count"`
+		SyncWaiters  int  `json:"sync_waiters"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&st); err != nil {
+		return m
+	}
+	m.Available = true
+	if st.NPU7Active || st.Busy || st.RunningCount > 0 {
+		m.Running = max(1, st.RunningCount)
+	}
+	m.Waiting = max(0, st.QueuedCount+st.SyncWaiters)
+	return m
 }
 
 // parsePrometheusMetrics 解析 vLLM / vLLM-Omni 暴露的运行队列、排队数与 KV Cache 占用率指标。
